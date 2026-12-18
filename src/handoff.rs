@@ -1,0 +1,220 @@
+//! Cache-friendly side-request handoff compaction (`HandoffCompaction`) emitting immutable
+//! `CompactionEpoch` summary boundaries (RFC-0001 §4.4 Slot 2 & Slot 5).
+
+use crate::error::MiddlewareError;
+use oms_contracts::{
+    BlobRef, CanonicalMessage, ContentDigest, ExecutionContextScope, ModuleIdentity,
+    ProjectionConstraints, PromptContribution, PromptPrefixFingerprint, PromptRegion, SpanRange,
+    TrustClass,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+/// Default prompt appended at the tail of the active cached prefix during a side-request handoff.
+pub const DEFAULT_HANDOFF_PROMPT: &str = "Summarize the preceding session history into a concise, factual compaction handoff covering completed work, active constraints, key file paths, and pending tasks. Do not invoke tools.";
+
+/// Configuration for [`HandoffCompaction`].
+#[derive(Debug, Clone)]
+pub struct HandoffConfig {
+    /// Minimum number of newest tail entries kept verbatim after the compaction boundary.
+    pub keep_recent_entries: usize,
+    /// Maximum token budget requested for the generated handoff summary.
+    pub max_summary_tokens: u64,
+    /// Module identity attached to emitted [`PromptContribution`]s.
+    pub module_identity: ModuleIdentity,
+    /// Context visibility scope attached to emitted [`PromptContribution`]s.
+    pub scope: ExecutionContextScope,
+    /// Priority for the emitted `PromptRegion::CompactionEpoch` contribution.
+    pub priority: i32,
+}
+
+/// Cache-friendly side-request plan built over the active immutable transcript prefix.
+///
+/// Reuses the exact active prefix without rewriting earlier turns so the provider's
+/// prompt KV cache stays warm while generating the handoff summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffSideRequest {
+    pub source_revision: u64,
+    pub prefix_entry_ids: Vec<u64>,
+    pub kept_tail_entry_ids: Vec<u64>,
+    pub compacted_span: SpanRange,
+    pub first_kept_entry_id: Option<u64>,
+    pub cache_prefix_fingerprint: PromptPrefixFingerprint,
+    pub handoff_prompt: String,
+    pub max_summary_tokens: u64,
+}
+
+/// Immutable `CompactionEpoch` summary boundary emitted once the side-request completes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionEpochBoundary {
+    pub epoch_id: u64,
+    pub source_revision: u64,
+    pub compacted_span: SpanRange,
+    pub first_kept_entry_id: Option<u64>,
+    pub summary_text: String,
+    pub summary_digest: ContentDigest,
+    pub prompt_contribution: PromptContribution,
+}
+
+/// Side-request handoff compaction planner.
+#[derive(Debug, Clone, Default)]
+pub struct HandoffCompaction;
+
+impl HandoffCompaction {
+    pub fn new() -> Self {
+        Self
+    }
+
+    /// Build a cache-friendly [`HandoffSideRequest`] over `messages`.
+    ///
+    /// Guarantees:
+    /// - Rejects stale revisions (`source_revision != current_revision`).
+    /// - Never splits an atomic exchange group declared in `constraints.atomic_exchange_groups`.
+    /// - Aligns cleanly to `constraints.warm_prefix_boundaries` when a warm boundary falls
+    ///   inside the summarizable prefix.
+    /// - Computes a deterministic [`PromptPrefixFingerprint`] over the immutable prefix.
+    pub fn build_side_request(
+        &self,
+        messages: &[CanonicalMessage],
+        source_revision: u64,
+        current_revision: u64,
+        constraints: &ProjectionConstraints,
+        config: &HandoffConfig,
+    ) -> Result<HandoffSideRequest, MiddlewareError> {
+        if source_revision != current_revision {
+            return Err(MiddlewareError::StaleSourceRevision {
+                expected: source_revision,
+                current: current_revision,
+            });
+        }
+        if messages.is_empty() {
+            return Err(MiddlewareError::EmptyHistory);
+        }
+
+        // Initial candidate cut keeping `keep_recent_entries` tail messages verbatim.
+        let mut cut_idx = messages.len().saturating_sub(config.keep_recent_entries);
+        if cut_idx == 0 {
+            return Err(MiddlewareError::InvalidConstraint(
+                "history has no older prefix entries before keep_recent_entries".to_owned(),
+            ));
+        }
+
+        // Prefer aligning to the largest warm prefix boundary strictly <= `cut_idx` if present
+        // and non-zero (keeps the KV cache prefix aligned on provider-advertised boundaries).
+        if let Some(aligned) = constraints
+            .warm_prefix_boundaries
+            .iter()
+            .copied()
+            .map(|b| b as usize)
+            .filter(|&b| b > 0 && b <= cut_idx)
+            .max()
+        {
+            cut_idx = aligned;
+        }
+
+        // Never cut across the middle of an atomic exchange group: slide cut_idx backward
+        // if an atomic group straddles `cut_idx - 1` and `cut_idx`.
+        while cut_idx > 0 && cut_splits_atomic_group(messages, cut_idx, constraints) {
+            cut_idx -= 1;
+        }
+
+        if cut_idx == 0 {
+            return Err(MiddlewareError::InvalidConstraint(
+                "cannot find a handoff cut without splitting an atomic exchange group".to_owned(),
+            ));
+        }
+
+        let prefix_msgs = &messages[..cut_idx];
+        let tail_msgs = &messages[cut_idx..];
+
+        let prefix_entry_ids: Vec<u64> = prefix_msgs.iter().map(|m| m.entry_id).collect();
+        let kept_tail_entry_ids: Vec<u64> = tail_msgs.iter().map(|m| m.entry_id).collect();
+        let compacted_span = SpanRange {
+            start_entry: prefix_msgs.first().expect("non-empty prefix").entry_id,
+            end_entry: prefix_msgs.last().expect("non-empty prefix").entry_id,
+        };
+        let first_kept_entry_id = tail_msgs.first().map(|m| m.entry_id);
+
+        // Compute deterministic SHA-256 fingerprint over the immutable active prefix.
+        let serialized_prefix = serde_json::to_vec(prefix_msgs).unwrap_or_default();
+        let prefix_digest = ContentDigest::sha256_of(&serialized_prefix);
+        let cache_prefix_fingerprint =
+            PromptPrefixFingerprint::new(format!("prefix:{}", prefix_digest.as_hex()))
+                .expect("sha256 prefix fingerprint is valid");
+
+        Ok(HandoffSideRequest {
+            source_revision,
+            prefix_entry_ids,
+            kept_tail_entry_ids,
+            compacted_span,
+            first_kept_entry_id,
+            cache_prefix_fingerprint,
+            handoff_prompt: DEFAULT_HANDOFF_PROMPT.to_owned(),
+            max_summary_tokens: config.max_summary_tokens,
+        })
+    }
+
+    /// Emit an immutable [`CompactionEpochBoundary`] and `PromptRegion::CompactionEpoch`
+    /// [`PromptContribution`] from a completed side-request summary.
+    pub fn emit_epoch_boundary(
+        &self,
+        plan: &HandoffSideRequest,
+        epoch_id: u64,
+        summary_text: impl Into<String>,
+        estimated_summary_cost: u64,
+        config: &HandoffConfig,
+    ) -> Result<CompactionEpochBoundary, MiddlewareError> {
+        let summary_text = summary_text.into();
+        if summary_text.trim().is_empty() {
+            return Err(MiddlewareError::InvalidConstraint(
+                "handoff summary text must not be empty".to_owned(),
+            ));
+        }
+        let summary_digest = ContentDigest::sha256_of(summary_text.as_bytes());
+        let content_ref = BlobRef::new(format!("blob:compaction-epoch:{epoch_id}:{}", &summary_digest.as_hex()[..16]))
+            .map_err(|e| MiddlewareError::InvalidConstraint(e.to_string()))?;
+
+        let prompt_contribution = PromptContribution {
+            module_identity: config.module_identity.clone(),
+            contribution_id: format!("compaction-epoch-{epoch_id}"),
+            placement: PromptRegion::CompactionEpoch,
+            trust_class: TrustClass::TrustedStatic,
+            priority: config.priority,
+            scope: config.scope.clone(),
+            content_ref,
+            estimated_cost: estimated_summary_cost,
+            provenance: format!(
+                "handoff_compaction:rev={}:span={}..={}",
+                plan.source_revision, plan.compacted_span.start_entry, plan.compacted_span.end_entry
+            ),
+        };
+
+        Ok(CompactionEpochBoundary {
+            epoch_id,
+            source_revision: plan.source_revision,
+            compacted_span: plan.compacted_span,
+            first_kept_entry_id: plan.first_kept_entry_id,
+            summary_text,
+            summary_digest,
+            prompt_contribution,
+        })
+    }
+}
+
+fn cut_splits_atomic_group(
+    messages: &[CanonicalMessage],
+    cut_idx: usize,
+    constraints: &ProjectionConstraints,
+) -> bool {
+    if cut_idx == 0 || cut_idx >= messages.len() {
+        return false;
+    }
+    let left_ids: BTreeSet<u64> = messages[..cut_idx].iter().map(|m| m.entry_id).collect();
+    let right_ids: BTreeSet<u64> = messages[cut_idx..].iter().map(|m| m.entry_id).collect();
+
+    constraints.atomic_exchange_groups.iter().any(|group| {
+        let has_left = group.iter().any(|id| left_ids.contains(id));
+        let has_right = group.iter().any(|id| right_ids.contains(id));
+        has_left && has_right
+    })
+}

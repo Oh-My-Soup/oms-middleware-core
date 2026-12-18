@@ -1,0 +1,21 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/middleware-core"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Core OMS v2 Slot 5 middleware: ShakeCompaction, HandoffCompaction, SnapcompactPlanner, TtsrRuleEngine, and ModeGateMiddleware"
+
+[[interfaces]]
+slot = "middleware"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "shake_compaction",
+    "handoff_compaction",
+    "snapcompact_planner",
+    "ttsr_rules",
+    "mode_gate",
+]

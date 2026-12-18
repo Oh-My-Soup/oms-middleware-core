@@ -1,0 +1,57 @@
+//! `oms-middleware-core` — Core OMS v2 Slot 5 middleware components (RFC-0001 v5 §4.4 Slot 5, R15):
+//!
+//! 1. [`ShakeCompaction`] (`shake`): 4-stage surgical compaction with widened `u128` 80% integer
+//!    hysteresis (`5 * retained_cost <= 4 * context_limit`), immutable [`CompactionOverlay`],
+//!    atomic exchange preservation, and stale-revision / infeasible-budget rejection.
+//! 2. [`HandoffCompaction`] (`handoff`): cache-friendly side-request handoff planner emitting
+//!    immutable [`CompactionEpochBoundary`] prompt contributions.
+//! 3. [`SnapcompactPlanner`] (`snapcompact`): provider-aware bitmap archive grid planner with
+//!    exact integer >=25% CJK auto-switching (`4 * wide_chars >= total_chars`), foveation
+//!    (3 HQ head + denser middle + 3 HQ tail), and strict `MAX_FRAMES_DEFAULT = 80` + byte caps.
+//! 4. [`TtsrRuleEngine`] (`ttsr`): bounded, deterministic regex rule triggers emitting immutable
+//!    [`oms_contracts::MiddlewareProposal`]s and [`oms_contracts::PromptContribution`]s.
+//! 5. [`ModeGateMiddleware`] (`modes`): `AgentMode::{Normal, Plan, Goal, Prewalk}` tool gate.
+
+#![forbid(unsafe_code)]
+
+pub mod error;
+pub mod handoff;
+pub mod modes;
+pub mod shake;
+pub mod snapcompact;
+pub mod ttsr;
+
+pub use error::MiddlewareError;
+pub use handoff::{
+    CompactionEpochBoundary, HandoffCompaction, HandoffConfig, HandoffSideRequest,
+    DEFAULT_HANDOFF_PROMPT,
+};
+pub use modes::{AgentMode, ModeGateMiddleware, PrewalkTransitionSignal};
+pub use shake::{
+    estimate_message_cost, fits_hysteresis_budget, hysteresis_target_budget, CompactionOverlay,
+    EntryOverlayAction, ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage,
+};
+pub use snapcompact::{
+    is_cjk_or_wide_char, FrameQualityTier, PlannedFrame, ProviderFamily, SnapShape,
+    SnapShapeGeometry, SnapcompactConfig, SnapcompactPlan, SnapcompactPlanner,
+    DEFAULT_BYTE_BUDGET, DEFAULT_FRAME_BYTES_ESTIMATE, DENSE_FRAME_BYTES_ESTIMATE, HQ_HEAD_FRAMES,
+    HQ_TAIL_FRAMES, MAX_FRAMES_DEFAULT,
+};
+pub use ttsr::{
+    TtsrAction, TtsrEvaluation, TtsrLimits, TtsrRule, TtsrRuleEngine, DEFAULT_MAX_INPUT_BYTES,
+    DEFAULT_MAX_MATCHES_PER_EVAL, DEFAULT_MAX_RULES, DEFAULT_REGEX_SIZE_LIMIT,
+};
+
+/// Canonical OMS module identifier advertised in `oms-module.toml`.
+pub const MODULE_ID: &str = "oms/middleware-core";
+
+/// Canonical OMS publisher identifier advertised in `oms-module.toml`.
+pub const PUBLISHER_ID: &str = "oms-dev";
+
+/// Semantic package version of `oms-middleware-core`.
+pub const MODULE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Embedded `oms-module.toml` manifest for this middleware module.
+pub fn module_manifest_toml() -> &'static str {
+    include_str!("../oms-module.toml")
+}

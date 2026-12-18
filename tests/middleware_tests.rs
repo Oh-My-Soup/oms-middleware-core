@@ -1,0 +1,774 @@
+//! Comprehensive integration & unit tests for `oms-middleware-core`
+//! (RFC-0001 v5 §4.4 Slot 5, R15, Phase 2).
+
+#![forbid(unsafe_code)]
+
+use oms_contracts::{
+    ArtifactDigest, BranchId, CanonicalMessage, ContentBlock, ContractSlot, ExecutionContextScope,
+    ExecutionOwner, LogicalCallId, MessageRole, MiddlewareProposal, ModuleId, ModuleIdentity,
+    ModuleManifest, ModuleTransport, ProjectionConstraints, PromptRegion, PublisherId,
+    SchedulingClass, SessionId, SpanRange, StoreTrustRootId, TargetTriple, ToolCallSpec,
+    ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
+};
+use oms_middleware_core::{
+    fits_hysteresis_budget, module_manifest_toml, AgentMode, EntryOverlayAction, FrameQualityTier,
+    HandoffCompaction, HandoffConfig, MiddlewareError, ModeGateMiddleware, ProviderFamily,
+    ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage, SnapShape, SnapcompactConfig,
+    SnapcompactPlanner, TtsrAction, TtsrLimits, TtsrRule, TtsrRuleEngine, HQ_HEAD_FRAMES,
+    HQ_TAIL_FRAMES, MAX_FRAMES_DEFAULT, MODULE_ID,
+};
+use oms_sdk::Middleware;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn test_module_identity() -> ModuleIdentity {
+    ModuleIdentity {
+        store_trust_root_id: StoreTrustRootId::new("trust-root-dev").unwrap(),
+        publisher_id: PublisherId::new("oms-dev").unwrap(),
+        module_id: ModuleId::new(MODULE_ID).unwrap(),
+        version: semver::Version::new(0, 1, 0),
+        target_triple: TargetTriple::new("x86_64-unknown-linux-gnu").unwrap(),
+        transport: ModuleTransport::StaticRust,
+        artifact_digest: ArtifactDigest::sha256_of(b"oms-middleware-core"),
+    }
+}
+
+fn text_msg(entry_id: u64, role: MessageRole, text: &str) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: (entry_id > 1).then_some(entry_id - 1),
+        turn_id: TurnId::new(entry_id),
+        role,
+        content: vec![ContentBlock::Text {
+            text: text.to_owned(),
+        }],
+        created_at_unix_ms: 1_700_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn tool_call_msg(
+    entry_id: u64,
+    call_id: u64,
+    tool_name: &str,
+    args: serde_json::Value,
+) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: (entry_id > 1).then_some(entry_id - 1),
+        turn_id: TurnId::new(entry_id),
+        role: MessageRole::Assistant,
+        content: vec![ContentBlock::ToolCall(ToolCallSpec {
+            logical_call_id: LogicalCallId::new(call_id),
+            provider_call_id: None,
+            provider_item_id: None,
+            execution_owner: ExecutionOwner::Host,
+            tool_name: tool_name.to_owned(),
+            arguments_json: args,
+        })],
+        created_at_unix_ms: 1_700_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn tool_result_msg(
+    entry_id: u64,
+    call_id: u64,
+    tool_name: &str,
+    output_text: &str,
+    details_json: serde_json::Value,
+) -> CanonicalMessage {
+    CanonicalMessage {
+        entry_id,
+        parent_entry_id: (entry_id > 1).then_some(entry_id - 1),
+        turn_id: TurnId::new(entry_id),
+        role: MessageRole::Tool,
+        content: vec![ContentBlock::ToolResult(ToolResultBlock {
+            logical_call_id: LogicalCallId::new(call_id),
+            provider_call_id: None,
+            provider_item_id: None,
+            tool_name: tool_name.to_owned(),
+            outcome: ToolOutcome::Completed {
+                output: ToolOutput {
+                    content_blocks: vec![ContentBlock::Text {
+                        text: output_text.to_owned(),
+                    }],
+                    details_json,
+                    is_error: false,
+                    artifacts: Vec::new(),
+                },
+            },
+        })],
+        created_at_unix_ms: 1_700_000_000_000 + entry_id,
+        injection_receipts: Vec::new(),
+    }
+}
+
+fn make_tool_invocation(tool_id: &str, args: serde_json::Value) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::new(1),
+        tool_id: tool_id.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    }
+}
+
+// ============================================================================
+// Manifest Validation
+// ============================================================================
+
+#[test]
+fn manifest_parses_and_validates() {
+    let manifest = ModuleManifest::from_toml_str(module_manifest_toml())
+        .expect("oms-module.toml must parse and validate");
+    assert_eq!(manifest.module_id, ModuleId::new(MODULE_ID).unwrap());
+    assert_eq!(manifest.publisher_id, PublisherId::new("oms-dev").unwrap());
+    assert_eq!(manifest.module_package_version, semver::Version::new(0, 1, 0));
+    assert_eq!(manifest.trust_class, TrustClass::TrustedStatic);
+    assert_eq!(manifest.transport, ModuleTransport::StaticRust);
+    assert_eq!(manifest.interfaces.len(), 1);
+    assert_eq!(manifest.interfaces[0].slot, ContractSlot::Middleware);
+}
+
+// ============================================================================
+// 1. ShakeCompaction Tests
+// ============================================================================
+
+#[test]
+fn shake_rejects_stale_source_revision_and_infeasible_protected_budget() {
+    let shaker = ShakeCompaction::default();
+    let messages = vec![
+        text_msg(1, MessageRole::System, "pinned system prompt"),
+        text_msg(2, MessageRole::User, "hello"),
+    ];
+
+    // (a) Stale source revision -> StaleSourceRevision
+    let stale_req = ShakeRequest {
+        source_revision: 4,
+        current_revision: 5,
+        context_limit: 1000,
+        constraints: ProjectionConstraints::default(),
+        entry_costs: BTreeMap::from([(1, 100), (2, 100)]),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    let err_stale = shaker
+        .plan(&messages, &stale_req)
+        .expect_err("stale source revision must fail");
+    assert_eq!(
+        err_stale,
+        MiddlewareError::StaleSourceRevision {
+            expected: 4,
+            current: 5
+        }
+    );
+
+    // (b) Protected spans alone exceed 80% budget (`5 * 850 > 4 * 1000`) -> BudgetInfeasible!
+    let infeasible_req = ShakeRequest {
+        source_revision: 5,
+        current_revision: 5,
+        context_limit: 1000,
+        constraints: ProjectionConstraints {
+            protected_spans: vec![SpanRange {
+                start_entry: 1,
+                end_entry: 1,
+            }],
+            ..ProjectionConstraints::default()
+        },
+        entry_costs: BTreeMap::from([(1, 850), (2, 200)]),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    let err_infeasible = shaker
+        .plan(&messages, &infeasible_req)
+        .expect_err("protected cost > 80% budget must return BudgetInfeasible");
+    assert!(matches!(
+        err_infeasible,
+        MiddlewareError::BudgetInfeasible {
+            minimum_cost: 850,
+            context_limit: 1000,
+            target_budget: 800
+        }
+    ));
+}
+
+#[test]
+fn shake_enforces_exact_widened_integer_80_percent_hysteresis() {
+    // 5 * 800 <= 4 * 1000 (exact 80%) -> fits!
+    assert!(fits_hysteresis_budget(800, 1000));
+    // 5 * 801 > 4 * 1000 -> exceeds!
+    assert!(!fits_hysteresis_budget(801, 1000));
+    // Large u64 values near u64::MAX must NOT overflow (widened u128 arithmetic!)
+    let huge_limit = u64::MAX / 2;
+    let eighty_pct = (u128::from(huge_limit) * 4 / 5) as u64;
+    assert!(fits_hysteresis_budget(eighty_pct, huge_limit));
+    assert!(!fits_hysteresis_budget(eighty_pct + 1, huge_limit));
+
+    let shaker = ShakeCompaction::default();
+    let messages = vec![
+        text_msg(1, MessageRole::User, "turn 1"),
+        text_msg(2, MessageRole::Assistant, "turn 2"),
+    ];
+    let req = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 1000,
+        constraints: ProjectionConstraints::default(),
+        entry_costs: BTreeMap::from([(1, 400), (2, 400)]),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    // Total is exactly 800 = 80% of 1000 -> stops immediately with 0 stages executed!
+    let overlay = shaker.plan(&messages, &req).expect("80% exact fits");
+    assert_eq!(overlay.retained_cost, 800);
+    assert!(overlay.stages_executed.is_empty());
+}
+
+#[test]
+fn shake_never_splits_atomic_exchange_and_never_mutates_original_tool_args_in_place() {
+    let original_args = serde_json::json!({
+        "path": "src/main.rs",
+        "content": "fn main() { println!(\"very large file payload...\"); }".repeat(20)
+    });
+
+    let messages = vec![
+        text_msg(1, MessageRole::System, "system instructions"),
+        // Atomic group A: entries 2 & 3 (protected via entry 2 -> WHOLE group must stay intact!)
+        tool_call_msg(2, 10, "read_file", serde_json::json!({ "path": "a.rs" })),
+        tool_result_msg(
+            3,
+            10,
+            "read_file",
+            &"A".repeat(800),
+            serde_json::json!({ "path": "a.rs" }),
+        ),
+        // Atomic group B: entries 4 & 5 (unprotected, oversized tool_call args -> Stage 3 collapses WHOLE pair!)
+        tool_call_msg(4, 11, "write_file", original_args.clone()),
+        tool_result_msg(
+            5,
+            11,
+            "write_file",
+            &"W".repeat(600),
+            serde_json::json!({ "written": true }),
+        ),
+        // Long non-protected prose entry 6
+        text_msg(6, MessageRole::Assistant, &"long explanation ".repeat(80)),
+    ];
+    let snapshot_before = messages.clone();
+
+    let shaker = ShakeCompaction::new(ShakeConfig {
+        structural_residual_cost: 120,
+        stub_entry_cost: 16,
+        prose_residual_cost: 24,
+        ..ShakeConfig::default()
+    });
+
+    // Context limit = 1000 -> 80% target = 800.
+    // Protected entries: 1 (100), and group [2, 3] because 2 is in protected_spans -> 2 (100) + 3 (200) = 400 protected!
+    // Unprotected: 4 (450, pure ToolCall so Stage 2 skips it!), 5 (300), 6 (250).
+    // Initial total = 1400 > 800.
+    // Stage 2 trims entry 5 (300->120) and entry 6 (250->120) => total = 400 + 450 + 120 + 120 = 1090 > 800.
+    // Stage 3 collapses atomic group [4, 5] TOGETHER (450+120 -> 16+16 = 32) => total = 400 + 32 + 120 = 552 <= 800!
+    let req = ShakeRequest {
+        source_revision: 7,
+        current_revision: 7,
+        context_limit: 1000,
+        constraints: ProjectionConstraints {
+            protected_spans: vec![
+                SpanRange {
+                    start_entry: 1,
+                    end_entry: 1,
+                },
+                // Only entry 2 is listed in protected_spans, yet entry 3 belongs to atomic group [2, 3]!
+                SpanRange {
+                    start_entry: 2,
+                    end_entry: 2,
+                },
+            ],
+            atomic_exchange_groups: vec![vec![2, 3], vec![4, 5]],
+            warm_prefix_boundaries: vec![3],
+            ..ProjectionConstraints::default()
+        },
+        entry_costs: BTreeMap::from([
+            (1, 100),
+            (2, 100),
+            (3, 200),
+            (4, 450),
+            (5, 300),
+            (6, 250),
+        ]),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+
+    let overlay = shaker.plan(&messages, &req).expect("shake must succeed");
+
+    // 1. Original messages & tool_call args are 100% immutable (NEVER mutated in place)!
+    assert_eq!(messages, snapshot_before);
+    match &messages[3].content[0] {
+        ContentBlock::ToolCall(spec) => assert_eq!(spec.arguments_json, original_args),
+        other => panic!("expected original ToolCall untouched, got {other:?}"),
+    }
+
+    // 2. Widened integer 80% hysteresis satisfied.
+    assert!(fits_hysteresis_budget(
+        overlay.retained_cost,
+        req.context_limit
+    ));
+    assert!(overlay.stages_executed.contains(&ShakeStage::StructuralTrim));
+    assert!(overlay
+        .stages_executed
+        .contains(&ShakeStage::AtomicExchangeCollapse));
+
+    // 3. Atomic group [2, 3] was NEVER split even though only entry 2 was in protected_spans!
+    assert!(matches!(
+        overlay.entry_actions.get(&2),
+        Some(EntryOverlayAction::Retained { .. })
+    ));
+    assert!(matches!(
+        overlay.entry_actions.get(&3),
+        Some(EntryOverlayAction::Retained { .. })
+    ));
+
+    // 4. Atomic group [4, 5] collapsed TOGETHER as an atomic unit!
+    assert_eq!(overlay.collapsed_atomic_groups, vec![vec![4, 5]]);
+    assert!(matches!(
+        overlay.entry_actions.get(&4),
+        Some(EntryOverlayAction::CollapsedAtomicExchange { .. })
+    ));
+    assert!(matches!(
+        overlay.entry_actions.get(&5),
+        Some(EntryOverlayAction::CollapsedAtomicExchange { .. })
+    ));
+
+    // 5. Projected view preserves 1:1 pairing for [4, 5] with clean stub pair!
+    let projected = overlay.apply(&messages);
+    let p4 = projected.iter().find(|m| m.entry_id == 4).unwrap();
+    let p5 = projected.iter().find(|m| m.entry_id == 5).unwrap();
+    assert!(matches!(
+        &p4.content[0],
+        ContentBlock::ToolCall(spec) if spec.logical_call_id == LogicalCallId::new(11)
+            && spec.arguments_json == serde_json::json!({})
+    ));
+    assert!(matches!(
+        &p5.content[0],
+        ContentBlock::ToolResult(res) if res.logical_call_id == LogicalCallId::new(11)
+    ));
+}
+
+#[test]
+fn shake_stage1_dead_weight_and_stage4_deep_prose_trim() {
+    let shaker = ShakeCompaction::default();
+    let messages = vec![
+        text_msg(1, MessageRole::User, "old dead weight"),
+        text_msg(2, MessageRole::Assistant, "short prose"),
+        text_msg(3, MessageRole::Assistant, "more prose"),
+    ];
+
+    // Stage 1 drops explicit dead weight entry 1 and immediately fits budget!
+    let req_s1 = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 500,
+        constraints: ProjectionConstraints::default(),
+        entry_costs: BTreeMap::from([(1, 300), (2, 150), (3, 150)]),
+        dead_weight_entry_ids: BTreeSet::from([1]),
+    };
+    let overlay_s1 = shaker.plan(&messages, &req_s1).expect("stage 1 suffices");
+    assert_eq!(overlay_s1.stages_executed, vec![ShakeStage::SupersedeAndDeadWeight]);
+    assert_eq!(overlay_s1.retained_cost, 300);
+    assert!(fits_hysteresis_budget(overlay_s1.retained_cost, 500));
+
+    // Stage 4 trims short prose entries (below structural_min_cost or text <= 240 chars) to fit tight budget!
+    let req_s4 = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 200, // 80% target = 160
+        constraints: ProjectionConstraints::default(),
+        entry_costs: BTreeMap::from([(1, 100), (2, 100), (3, 100)]),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    let overlay_s4 = shaker.plan(&messages, &req_s4).expect("stage 4 trims prose");
+    assert!(overlay_s4.stages_executed.contains(&ShakeStage::DeepProseTrim));
+    assert!(fits_hysteresis_budget(overlay_s4.retained_cost, 200));
+}
+
+// ============================================================================
+// 2. HandoffCompaction Tests
+// ============================================================================
+
+#[test]
+fn handoff_builds_cache_friendly_side_request_and_emits_compaction_epoch() {
+    let handoff = HandoffCompaction::new();
+    let messages = vec![
+        text_msg(1, MessageRole::User, "Start project"),
+        text_msg(2, MessageRole::Assistant, "Reading files"),
+        tool_call_msg(3, 1, "read_file", serde_json::json!({ "path": "lib.rs" })),
+        tool_result_msg(4, 1, "read_file", "pub fn ok() {}", serde_json::json!({})),
+        text_msg(5, MessageRole::Assistant, "Latest reply"),
+    ];
+
+    let config = HandoffConfig {
+        keep_recent_entries: 2, // Would naively cut between entry 3 and entry 4 -> splits atomic [3, 4]!
+        max_summary_tokens: 512,
+        module_identity: test_module_identity(),
+        scope: ExecutionContextScope::UserGlobal,
+        priority: 50,
+    };
+
+    let constraints = ProjectionConstraints {
+        atomic_exchange_groups: vec![vec![3, 4]],
+        ..ProjectionConstraints::default()
+    };
+
+    // Stale revision rejected!
+    assert!(matches!(
+        handoff.build_side_request(&messages, 1, 2, &constraints, &config),
+        Err(MiddlewareError::StaleSourceRevision {
+            expected: 1,
+            current: 2
+        })
+    ));
+
+    // Valid revision slides cut backward before [3, 4] so atomic exchange is NOT split!
+    let side_req = handoff
+        .build_side_request(&messages, 2, 2, &constraints, &config)
+        .expect("handoff side request succeeds");
+    assert_eq!(side_req.prefix_entry_ids, vec![1, 2]);
+    assert_eq!(side_req.kept_tail_entry_ids, vec![3, 4, 5]);
+    assert_eq!(side_req.first_kept_entry_id, Some(3));
+    assert_eq!(
+        side_req.compacted_span,
+        SpanRange {
+            start_entry: 1,
+            end_entry: 2
+        }
+    );
+    assert!(side_req.cache_prefix_fingerprint.as_str().starts_with("prefix:"));
+
+    let boundary = handoff
+        .emit_epoch_boundary(
+            &side_req,
+            1,
+            "Completed initial repo inspection and ready for edits.",
+            48,
+            &config,
+        )
+        .expect("emit CompactionEpochBoundary");
+    assert_eq!(boundary.epoch_id, 1);
+    assert_eq!(boundary.first_kept_entry_id, Some(3));
+    assert_eq!(
+        boundary.prompt_contribution.placement,
+        PromptRegion::CompactionEpoch
+    );
+    assert_eq!(boundary.prompt_contribution.estimated_cost, 48);
+}
+
+// ============================================================================
+// 3. SnapcompactPlanner Tests
+// ============================================================================
+
+#[test]
+fn snapcompact_selects_provider_shapes_and_integer_cjk_auto_switch() {
+    let ascii_text = "fn main() { println!(\"hello world\"); }";
+
+    let (anth_shape, _, _, anth_cjk) =
+        SnapcompactPlanner::select_shape(ProviderFamily::Anthropic, ascii_text);
+    assert_eq!(anth_shape, SnapShape::Anthropic11x16Bw);
+    assert!(!anth_cjk);
+
+    let (oai_shape, _, _, oai_cjk) =
+        SnapcompactPlanner::select_shape(ProviderFamily::OpenAi, ascii_text);
+    assert_eq!(oai_shape, SnapShape::OpenAiGoogle8x22Bw);
+    assert!(!oai_cjk);
+
+    let (goog_shape, _, _, goog_cjk) =
+        SnapcompactPlanner::select_shape(ProviderFamily::Google, ascii_text);
+    assert_eq!(goog_shape, SnapShape::OpenAiGoogle8x22Bw);
+    assert!(!goog_cjk);
+
+    // Exact 25% CJK (`4 * 2 >= 8`) triggers Cjk16Bw auto-switch!
+    let cjk_exact_25 = "abcdef中文";
+    let (cjk_shape, wide, total, switched) =
+        SnapcompactPlanner::select_shape(ProviderFamily::Anthropic, cjk_exact_25);
+    assert_eq!(wide, 2);
+    assert_eq!(total, 8);
+    assert!(switched);
+    assert_eq!(cjk_shape, SnapShape::Cjk16Bw);
+
+    // Just below 25% (`4 * 1 < 5`) stays on provider shape!
+    let cjk_20 = "abcd中";
+    let (below_shape, wide2, total2, switched2) =
+        SnapcompactPlanner::select_shape(ProviderFamily::Anthropic, cjk_20);
+    assert_eq!(wide2, 1);
+    assert_eq!(total2, 5);
+    assert!(!switched2);
+    assert_eq!(below_shape, SnapShape::Anthropic11x16Bw);
+}
+
+#[test]
+fn snapcompact_foveates_long_archives_and_enforces_80_frame_and_byte_caps() {
+    // Use smaller chars-per-frame overrides so we can deterministically exercise foveation
+    // and the 80-frame cap with a fast test payload.
+    let planner = SnapcompactPlanner::new(SnapcompactConfig {
+        max_frames: 120, // Requests 120, must clamp strictly to MAX_FRAMES_DEFAULT = 80!
+        byte_budget: 20_000_000,
+        hq_chars_per_frame_override: Some(100),
+        dense_chars_per_frame_override: Some(150),
+    });
+
+    // 1. Medium archive (12 frames worth): 3 HQ head + denser middle + 3 HQ tail
+    let medium_text = "x".repeat(1_500);
+    let med_plan = planner.plan(ProviderFamily::Anthropic, &medium_text);
+    assert!(med_plan.foveated);
+    assert_eq!(med_plan.max_frames_cap, MAX_FRAMES_DEFAULT);
+    assert_eq!(med_plan.primary_shape, SnapShape::Anthropic11x16Bw);
+    assert_eq!(med_plan.dense_middle_shape, SnapShape::Dense8x16Bw);
+
+    let head_count = med_plan
+        .frames
+        .iter()
+        .filter(|f| f.tier == FrameQualityTier::HighQualityHead)
+        .count();
+    let mid_count = med_plan
+        .frames
+        .iter()
+        .filter(|f| f.tier == FrameQualityTier::DenseMiddle)
+        .count();
+    let tail_count = med_plan
+        .frames
+        .iter()
+        .filter(|f| f.tier == FrameQualityTier::HighQualityTail)
+        .count();
+    assert_eq!(head_count, HQ_HEAD_FRAMES);
+    assert!(mid_count >= 1);
+    assert_eq!(tail_count, HQ_TAIL_FRAMES);
+    // Verify middle frames use denser shape while head/tail use primary shape!
+    for f in &med_plan.frames {
+        match f.tier {
+            FrameQualityTier::HighQualityHead | FrameQualityTier::HighQualityTail => {
+                assert_eq!(f.shape, SnapShape::Anthropic11x16Bw);
+            }
+            FrameQualityTier::DenseMiddle => {
+                assert_eq!(f.shape, SnapShape::Dense8x16Bw);
+            }
+        }
+    }
+
+    // 2. Very long archive (> 100 frames worth) MUST cap at MAX_FRAMES_DEFAULT = 80!
+    let huge_text = "a".repeat(20_000);
+    let capped_plan = planner.plan(ProviderFamily::OpenAi, &huge_text);
+    assert_eq!(capped_plan.frames.len(), MAX_FRAMES_DEFAULT);
+    assert!(capped_plan.dropped_frames > 0);
+    assert_eq!(capped_plan.frames[0].tier, FrameQualityTier::HighQualityHead);
+    assert_eq!(
+        capped_plan.frames.last().unwrap().tier,
+        FrameQualityTier::HighQualityTail
+    );
+
+    // 3. Tight byte budget enforces `estimated_total_bytes <= byte_budget`!
+    let byte_planner = SnapcompactPlanner::new(SnapcompactConfig {
+        max_frames: MAX_FRAMES_DEFAULT,
+        byte_budget: 500_000,
+        hq_chars_per_frame_override: Some(100),
+        dense_chars_per_frame_override: Some(150),
+    });
+    let byte_plan = byte_planner.plan(ProviderFamily::Anthropic, &medium_text);
+    assert!(byte_plan.estimated_total_bytes <= 500_000);
+    assert!(byte_plan.frames.len() <= 4);
+}
+
+// ============================================================================
+// 4. TtsrRuleEngine Tests
+// ============================================================================
+
+#[tokio::test]
+async fn ttsr_rule_engine_evaluates_deterministically_with_bounded_limits() {
+    let mut engine = TtsrRuleEngine::new(
+        test_module_identity(),
+        TtsrLimits {
+            max_rules: 3,
+            max_input_bytes: 256,
+            max_matches_per_eval: 4,
+            regex_size_limit_bytes: 64 * 1024,
+        },
+    );
+
+    // Add out of priority order to verify deterministic sorting `(Reverse(priority), rule_id)`.
+    engine
+        .add_rule(TtsrRule {
+            rule_id: "z-remind-tests".to_owned(),
+            priority: 10,
+            pattern: r"cargo\s+build".to_owned(),
+            tool_filter: Some(vec!["shell".to_owned()]),
+            action: TtsrAction::ContributePrompt {
+                placement: PromptRegion::TurnLocalRecall,
+                content: "Remember to run cargo test with -D warnings.".to_owned(),
+                provenance: "ttsr:z-remind-tests".to_owned(),
+            },
+        })
+        .unwrap();
+    engine
+        .add_rule(TtsrRule {
+            rule_id: "a-remind-clippy".to_owned(),
+            priority: 10,
+            pattern: r"cargo".to_owned(),
+            tool_filter: Some(vec!["shell".to_owned()]),
+            action: TtsrAction::ContributePrompt {
+                placement: PromptRegion::TurnLocalRecall,
+                content: "Keep zero compiler warnings.".to_owned(),
+                provenance: "ttsr:a-remind-clippy".to_owned(),
+            },
+        })
+        .unwrap();
+    engine
+        .add_rule(TtsrRule {
+            rule_id: "deny-prod-drop".to_owned(),
+            priority: 100,
+            pattern: r"DROP\s+DATABASE".to_owned(),
+            tool_filter: None,
+            action: TtsrAction::DenyEffect {
+                reason: "DROP DATABASE is blocked by TTSR safety rule".to_owned(),
+                hard_denial: true,
+            },
+        })
+        .unwrap();
+
+    // Enforces max_rules bound!
+    let over_limit = engine.add_rule(TtsrRule {
+        rule_id: "fourth-rule".to_owned(),
+        priority: 1,
+        pattern: "foo".to_owned(),
+        tool_filter: None,
+        action: TtsrAction::DenyEffect {
+            reason: "nope".to_owned(),
+            hard_denial: false,
+        },
+    });
+    assert_eq!(
+        over_limit,
+        Err(MiddlewareError::RuleLimitExceeded { max_rules: 3 })
+    );
+
+    // Deterministic order: priority 100 first, then priority 10 sorted alphabetically (`a-` before `z-`).
+    assert_eq!(
+        engine.ordered_rule_ids(),
+        vec!["deny-prod-drop", "a-remind-clippy", "z-remind-tests"]
+    );
+
+    // Evaluate invocation matching both prompt rules in deterministic order.
+    let scope = ExecutionContextScope::Session {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+    };
+    let build_inv = make_tool_invocation("shell", serde_json::json!({ "command": "cargo build" }));
+    let eval = engine.evaluate_invocation(&build_inv, &scope);
+    assert_eq!(
+        eval.matched_rule_ids,
+        vec!["a-remind-clippy", "z-remind-tests"]
+    );
+    assert_eq!(eval.prompt_contributions.len(), 2);
+
+    // Middleware trait returns DenyEffect when high-priority deny rule triggers!
+    let drop_inv =
+        make_tool_invocation("shell", serde_json::json!({ "command": "psql -c 'DROP DATABASE prod'" }));
+    let proposal = engine.before_tool_authorize(&drop_inv).await.unwrap();
+    assert!(matches!(
+        proposal,
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    // Bounded input scanning truncates oversized inputs safely.
+    let huge = format!("{}DROP DATABASE", "x".repeat(512));
+    let bounded_eval = engine.evaluate_text(&huge, Some("shell"), &scope);
+    assert!(bounded_eval.input_truncated);
+    assert!(bounded_eval.matched_rule_ids.is_empty());
+}
+
+// ============================================================================
+// 5. ModeGateMiddleware Tests
+// ============================================================================
+
+#[tokio::test]
+async fn mode_gate_plan_blocks_write_and_exec_while_permitting_read() {
+    let gate = ModeGateMiddleware::new(AgentMode::Plan, test_module_identity());
+    gate.register_tool_class("custom_reader", SchedulingClass::Read);
+    gate.register_tool_class("custom_writer", SchedulingClass::Write);
+    gate.register_tool_class("custom_exec", SchedulingClass::Exec);
+
+    // Read tools MUST be allowed in Plan mode!
+    for read_tool in ["read_file", "list_dir", "custom_reader"] {
+        let inv = make_tool_invocation(read_tool, serde_json::json!({}));
+        let res = gate.before_tool_authorize(&inv).await.unwrap();
+        assert_eq!(
+            res,
+            MiddlewareProposal::AllowUnchanged,
+            "Plan mode must allow Read tool `{read_tool}`"
+        );
+    }
+
+    // Write, Exec, and unknown tools MUST be denied in Plan mode!
+    for blocked in ["write_file", "edit_file", "shell", "custom_writer", "custom_exec", "unregistered_tool"] {
+        let inv = make_tool_invocation(blocked, serde_json::json!({}));
+        let res = gate.before_tool_authorize(&inv).await.unwrap();
+        assert!(
+            matches!(
+                res,
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "Plan mode must deny `{blocked}`, got {res:?}"
+        );
+    }
+
+    // Switching to Normal mode permits Write & Exec cleanly!
+    gate.set_mode(AgentMode::Normal);
+    let shell_inv = make_tool_invocation("shell", serde_json::json!({ "command": "ls" }));
+    assert_eq!(
+        gate.before_tool_authorize(&shell_inv).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // Prewalk mode blocks mutations until plan checklist exists and tracks transition signal!
+    gate.set_mode(AgentMode::Prewalk);
+    gate.set_prewalk_target_mode(AgentMode::Goal);
+    assert!(!gate.prewalk_signal().ready_to_transition);
+    assert!(gate.apply_prewalk_transition().is_none());
+    assert!(matches!(
+        gate.before_tool_authorize(&shell_inv).await.unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    let signal = gate.record_plan_checklist(4);
+    assert!(signal.checklist_present);
+    assert_eq!(signal.checklist_item_count, 4);
+    assert!(signal.ready_to_transition);
+    assert_eq!(signal.suggested_next_mode, AgentMode::Goal);
+
+    let next_mode = gate.apply_prewalk_transition();
+    assert_eq!(next_mode, Some(AgentMode::Goal));
+    assert_eq!(gate.mode(), AgentMode::Goal);
+    assert_eq!(
+        gate.before_tool_authorize(&shell_inv).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // ModeGateMiddleware contributes guidance prompt in Goal mode!
+    let contribs = gate
+        .contribute_prompt(
+            SessionId::initial(),
+            BranchId::initial(),
+            &ExecutionContextScope::UserGlobal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(contribs.len(), 1);
+    assert_eq!(contribs[0].placement, PromptRegion::SystemInstructions);
+}

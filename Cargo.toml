@@ -1,0 +1,21 @@
+[package]
+name = "oms-middleware-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+description = "Core OMS v2 Slot 5 middleware: 4-stage surgical ShakeCompaction, HandoffCompaction, SnapcompactPlanner, TtsrRuleEngine, and ModeGateMiddleware (RFC-0001 §4.4 Slot 5, R15)"
+
+[dependencies]
+async-trait = "0.1"
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
+regex = "1"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+toml = "0.8"

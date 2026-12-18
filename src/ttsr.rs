@@ -1,0 +1,323 @@
+//! Time-Traveling Stream Rules (`TtsrRuleEngine`) — deterministic, bounded regex/pattern
+//! rule engine producing immutable [`MiddlewareProposal`]s and [`PromptContribution`]s
+//! (RFC-0001 §4.4 Slot 5, R15).
+
+use crate::error::MiddlewareError;
+use async_trait::async_trait;
+use oms_contracts::{
+    BlobRef, BranchId, ContentDigest, ExecutionContextScope, MiddlewareProposal, ModuleIdentity,
+    PromptContribution, PromptRegion, SessionId, ToolInvocation, TrustClass,
+};
+use oms_sdk::{Middleware, SdkError};
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::sync::RwLock;
+
+/// Default maximum rules permitted in a single [`TtsrRuleEngine`].
+pub const DEFAULT_MAX_RULES: usize = 64;
+
+/// Default maximum UTF-8 bytes scanned per evaluation (64 KiB).
+pub const DEFAULT_MAX_INPUT_BYTES: usize = 64 * 1024;
+
+/// Default maximum matching rules collected per evaluation.
+pub const DEFAULT_MAX_MATCHES_PER_EVAL: usize = 16;
+
+/// Default compiled regex size cap (256 KiB).
+pub const DEFAULT_REGEX_SIZE_LIMIT: usize = 256 * 1024;
+
+/// Bounded execution limits for [`TtsrRuleEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtsrLimits {
+    pub max_rules: usize,
+    pub max_input_bytes: usize,
+    pub max_matches_per_eval: usize,
+    pub regex_size_limit_bytes: usize,
+}
+
+impl Default for TtsrLimits {
+    fn default() -> Self {
+        Self {
+            max_rules: DEFAULT_MAX_RULES,
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            max_matches_per_eval: DEFAULT_MAX_MATCHES_PER_EVAL,
+            regex_size_limit_bytes: DEFAULT_REGEX_SIZE_LIMIT,
+        }
+    }
+}
+
+/// Immutable action emitted when a [`TtsrRule`] matches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TtsrAction {
+    /// Emit [`MiddlewareProposal::DenyEffect`].
+    DenyEffect { reason: String, hard_denial: bool },
+    /// Emit [`MiddlewareProposal::ContributePrompt`] + [`PromptContribution`].
+    ContributePrompt {
+        placement: PromptRegion,
+        content: String,
+        provenance: String,
+    },
+    /// Emit [`MiddlewareProposal::RewriteToolArguments`] (invalidates prior approvals per R15).
+    RewriteToolArguments {
+        new_arguments_json: serde_json::Value,
+        reason: String,
+    },
+}
+
+/// Declarative pattern/regex rule specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TtsrRule {
+    pub rule_id: String,
+    /// Higher priority evaluates first; ties break lexicographically by `rule_id`.
+    pub priority: i32,
+    /// Regular expression pattern compiled with bounded size limits.
+    pub pattern: String,
+    /// Optional allow-list of `tool_id`s this rule applies to (`None` applies to all).
+    #[serde(default)]
+    pub tool_filter: Option<Vec<String>>,
+    /// Immutable action produced on match.
+    pub action: TtsrAction,
+}
+
+#[derive(Debug)]
+struct CompiledTtsrRule {
+    rule: TtsrRule,
+    regex: Regex,
+}
+
+/// Result of evaluating text or a [`ToolInvocation`] against [`TtsrRuleEngine`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TtsrEvaluation {
+    pub matched_rule_ids: Vec<String>,
+    pub proposals: Vec<MiddlewareProposal>,
+    pub prompt_contributions: Vec<PromptContribution>,
+    pub input_truncated: bool,
+}
+
+/// Deterministic, bounded TTSR rule engine implementing [`oms_sdk::Middleware`].
+pub struct TtsrRuleEngine {
+    middleware_id: String,
+    module_identity: ModuleIdentity,
+    limits: TtsrLimits,
+    rules: Vec<CompiledTtsrRule>,
+    /// Last triggered prompt contributions (optional cache for `Middleware::contribute_prompt`).
+    queued_contributions: RwLock<Vec<PromptContribution>>,
+}
+
+impl TtsrRuleEngine {
+    /// Create a fresh bounded [`TtsrRuleEngine`].
+    pub fn new(module_identity: ModuleIdentity, limits: TtsrLimits) -> Self {
+        Self {
+            middleware_id: "oms/middleware-core/ttsr".to_owned(),
+            module_identity,
+            limits,
+            rules: Vec::new(),
+            queued_contributions: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Register and compile a [`TtsrRule`], maintaining deterministic `(Reverse(priority), rule_id)` order.
+    pub fn add_rule(&mut self, rule: TtsrRule) -> Result<(), MiddlewareError> {
+        if self.rules.len() >= self.limits.max_rules {
+            return Err(MiddlewareError::RuleLimitExceeded {
+                max_rules: self.limits.max_rules,
+            });
+        }
+        if rule.rule_id.trim().is_empty() {
+            return Err(MiddlewareError::InvalidRule {
+                rule_id: rule.rule_id,
+                reason: "rule_id must not be empty".to_owned(),
+            });
+        }
+        if self.rules.iter().any(|r| r.rule.rule_id == rule.rule_id) {
+            return Err(MiddlewareError::InvalidRule {
+                rule_id: rule.rule_id,
+                reason: "duplicate rule_id".to_owned(),
+            });
+        }
+
+        let regex = RegexBuilder::new(&rule.pattern)
+            .size_limit(self.limits.regex_size_limit_bytes)
+            .dfa_size_limit(self.limits.regex_size_limit_bytes)
+            .build()
+            .map_err(|e| MiddlewareError::InvalidRule {
+                rule_id: rule.rule_id.clone(),
+                reason: format!("regex compilation failed: {e}"),
+            })?;
+
+        self.rules.push(CompiledTtsrRule { rule, regex });
+        self.rules
+            .sort_by(|a, b| (Reverse(a.rule.priority), &a.rule.rule_id).cmp(&(Reverse(b.rule.priority), &b.rule.rule_id)));
+        Ok(())
+    }
+
+    /// Return ordered rule IDs in exact deterministic evaluation order.
+    pub fn ordered_rule_ids(&self) -> Vec<&str> {
+        self.rules.iter().map(|r| r.rule.rule_id.as_str()).collect()
+    }
+
+    /// Evaluate arbitrary text against all rules with bounded scan length and match count.
+    pub fn evaluate_text(
+        &self,
+        text: &str,
+        tool_id: Option<&str>,
+        scope: &ExecutionContextScope,
+    ) -> TtsrEvaluation {
+        let (bounded, input_truncated) = slice_utf8_bounded(text, self.limits.max_input_bytes);
+        let mut matched_rule_ids = Vec::new();
+        let mut proposals = Vec::new();
+        let mut prompt_contributions = Vec::new();
+
+        for compiled in &self.rules {
+            if matched_rule_ids.len() >= self.limits.max_matches_per_eval {
+                break;
+            }
+            if let Some(filter) = &compiled.rule.tool_filter {
+                match tool_id {
+                    Some(tid) if filter.iter().any(|f| f == tid) => {}
+                    _ => continue,
+                }
+            }
+            if !compiled.regex.is_match(bounded) {
+                continue;
+            }
+
+            matched_rule_ids.push(compiled.rule.rule_id.clone());
+            match &compiled.rule.action {
+                TtsrAction::DenyEffect {
+                    reason,
+                    hard_denial,
+                } => {
+                    proposals.push(MiddlewareProposal::DenyEffect {
+                        reason: reason.clone(),
+                        hard_denial: *hard_denial,
+                    });
+                }
+                TtsrAction::ContributePrompt {
+                    placement,
+                    content,
+                    provenance,
+                } => {
+                    let digest = ContentDigest::sha256_of(content.as_bytes());
+                    let blob = BlobRef::new(format!(
+                        "blob:ttsr:{}:{}",
+                        compiled.rule.rule_id,
+                        &digest.as_hex()[..16]
+                    ))
+                    .unwrap_or_else(|_| BlobRef::new("blob:ttsr:contribution").expect("valid"));
+                    let contribution = PromptContribution {
+                        module_identity: self.module_identity.clone(),
+                        contribution_id: format!("ttsr-{}", compiled.rule.rule_id),
+                        placement: *placement,
+                        trust_class: TrustClass::TrustedStatic,
+                        priority: compiled.rule.priority,
+                        scope: scope.clone(),
+                        content_ref: blob,
+                        estimated_cost: (content.len() as u64).div_ceil(4).saturating_add(4),
+                        provenance: provenance.clone(),
+                    };
+                    proposals.push(MiddlewareProposal::ContributePrompt(contribution.clone()));
+                    prompt_contributions.push(contribution);
+                }
+                TtsrAction::RewriteToolArguments {
+                    new_arguments_json,
+                    reason,
+                } => {
+                    proposals.push(MiddlewareProposal::RewriteToolArguments {
+                        new_arguments_json: new_arguments_json.clone(),
+                        reason: reason.clone(),
+                    });
+                }
+            }
+        }
+
+        TtsrEvaluation {
+            matched_rule_ids,
+            proposals,
+            prompt_contributions,
+            input_truncated,
+        }
+    }
+
+    /// Evaluate a [`ToolInvocation`]'s serialized arguments against matching TTSR rules.
+    pub fn evaluate_invocation(
+        &self,
+        invocation: &ToolInvocation,
+        scope: &ExecutionContextScope,
+    ) -> TtsrEvaluation {
+        let serialized = invocation.arguments_json.to_string();
+        self.evaluate_text(&serialized, Some(&invocation.tool_id), scope)
+    }
+}
+
+#[async_trait]
+impl Middleware for TtsrRuleEngine {
+    fn middleware_id(&self) -> &str {
+        &self.middleware_id
+    }
+
+    async fn before_tool_authorize(
+        &self,
+        invocation: &ToolInvocation,
+    ) -> Result<MiddlewareProposal, SdkError> {
+        let scope = ExecutionContextScope::Session {
+            session_id: invocation.session_id,
+            branch_id: invocation.branch_id,
+        };
+        let eval = self.evaluate_invocation(invocation, &scope);
+
+        if !eval.prompt_contributions.is_empty() {
+            if let Ok(mut guard) = self.queued_contributions.write() {
+                guard.extend(eval.prompt_contributions);
+            }
+        }
+
+        // Security precedence: any DenyEffect takes precedence over rewrites/contributions.
+        if let Some(deny) = eval
+            .proposals
+            .iter()
+            .find(|p| matches!(p, MiddlewareProposal::DenyEffect { .. }))
+        {
+            return Ok(deny.clone());
+        }
+        Ok(eval
+            .proposals
+            .into_iter()
+            .next()
+            .unwrap_or(MiddlewareProposal::AllowUnchanged))
+    }
+
+    async fn contribute_prompt(
+        &self,
+        _session_id: SessionId,
+        _branch_id: BranchId,
+        scope: &ExecutionContextScope,
+    ) -> Result<Vec<PromptContribution>, SdkError> {
+        let mut guard = self
+            .queued_contributions
+            .write()
+            .map_err(|_| SdkError::Internal("TTSR contribution lock poisoned".into()))?;
+        let mut matching = Vec::new();
+        guard.retain(|contrib| {
+            if &contrib.scope == scope {
+                matching.push(contrib.clone());
+                false
+            } else {
+                true
+            }
+        });
+        Ok(matching)
+    }
+}
+
+fn slice_utf8_bounded(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
