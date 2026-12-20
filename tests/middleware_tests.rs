@@ -4,18 +4,20 @@
 #![forbid(unsafe_code)]
 
 use oms_contracts::{
-    ArtifactDigest, BranchId, CanonicalMessage, ContentBlock, ContractSlot, ExecutionContextScope,
-    ExecutionOwner, LogicalCallId, MessageRole, MiddlewareProposal, ModuleId, ModuleIdentity,
-    ModuleManifest, ModuleTransport, ProjectionConstraints, PromptRegion, PublisherId,
-    SchedulingClass, SessionId, SpanRange, StoreTrustRootId, TargetTriple, ToolCallSpec,
-    ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
+    ArtifactDigest, BranchId, CanonicalMessage, CapabilitySpec, ContentBlock, ContractSlot,
+    ExecutionContextScope, ExecutionOwner, LogicalCallId, MessageRole, MiddlewareProposal,
+    ModuleId, ModuleIdentity, ModuleManifest, ModuleTransport, ProjectionConstraints, PromptRegion,
+    PublisherId, ResourceHandleId, SchedulingClass, SessionId, SpanRange, StoreTrustRootId,
+    TargetTriple, ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock,
+    TrustClass, TurnId,
 };
 use oms_middleware_core::{
     fits_hysteresis_budget, module_manifest_toml, AgentMode, EntryOverlayAction, FrameQualityTier,
     HandoffCompaction, HandoffConfig, MiddlewareError, ModeGateMiddleware, ProviderFamily,
     ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage, SnapShape, SnapcompactConfig,
-    SnapcompactPlanner, TtsrAction, TtsrLimits, TtsrRule, TtsrRuleEngine, HQ_HEAD_FRAMES,
-    HQ_TAIL_FRAMES, MAX_FRAMES_DEFAULT, MODULE_ID,
+    SnapcompactPlanner, TtsrAction, TtsrLimits, TtsrRule, TtsrRuleEngine,
+    DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL,
+    HQ_HEAD_FRAMES, HQ_TAIL_FRAMES, MAX_FRAMES_DEFAULT, MODULE_ID,
 };
 use oms_sdk::Middleware;
 use std::collections::{BTreeMap, BTreeSet};
@@ -590,6 +592,7 @@ async fn ttsr_rule_engine_evaluates_deterministically_with_bounded_limits() {
             max_input_bytes: 256,
             max_matches_per_eval: 4,
             regex_size_limit_bytes: 64 * 1024,
+            fail_closed_on_truncation: true,
         },
     );
 
@@ -771,4 +774,336 @@ async fn mode_gate_plan_blocks_write_and_exec_while_permitting_read() {
         .unwrap();
     assert_eq!(contribs.len(), 1);
     assert_eq!(contribs[0].placement, PromptRegion::SystemInstructions);
+}
+
+// ============================================================================
+// Security Remediation Regression Tests (H19, M9, M10, M11, L4)
+// ============================================================================
+
+#[tokio::test]
+async fn h19_ttsr_64kib_padding_fails_closed_and_16_rule_saturation_cannot_hide_deny() {
+    // 1. 64 KiB padding past `DEFAULT_MAX_INPUT_BYTES` MUST fail closed when a DenyEffect rule exists!
+    let mut pad_engine = TtsrRuleEngine::new(test_module_identity(), TtsrLimits::default());
+    pad_engine
+        .add_rule(TtsrRule {
+            rule_id: "deny-drop".to_owned(),
+            priority: 100,
+            pattern: r"DROP\s+TABLE".to_owned(),
+            tool_filter: None,
+            action: TtsrAction::DenyEffect {
+                reason: "destructive SQL denied".to_owned(),
+                hard_denial: true,
+            },
+        })
+        .unwrap();
+    assert!(pad_engine.has_deny_rules());
+
+    let padded_cmd = format!("{} DROP TABLE users", "A".repeat(70_000));
+    let padded_inv = make_tool_invocation("shell", serde_json::json!({ "command": padded_cmd }));
+    let padded_proposal = pad_engine.before_tool_authorize(&padded_inv).await.unwrap();
+    assert!(
+        matches!(
+            padded_proposal,
+            MiddlewareProposal::DenyEffect {
+                hard_denial: true,
+                ..
+            }
+        ),
+        "64 KiB padded payload must fail closed with DenyEffect, got {padded_proposal:?}"
+    );
+
+    // 2. 16+ higher-priority ContributePrompt rules MUST NEVER mask a lower-priority DenyEffect rule!
+    let mut sat_engine = TtsrRuleEngine::new(
+        test_module_identity(),
+        TtsrLimits {
+            max_rules: 32,
+            max_matches_per_eval: 16,
+            ..TtsrLimits::default()
+        },
+    );
+    for i in 0..20 {
+        sat_engine
+            .add_rule(TtsrRule {
+                rule_id: format!("prompt-{i:02}"),
+                priority: 100,
+                pattern: "trigger".to_owned(),
+                tool_filter: None,
+                action: TtsrAction::ContributePrompt {
+                    placement: PromptRegion::TurnLocalRecall,
+                    content: format!("reminder {i}"),
+                    provenance: format!("ttsr:prompt-{i:02}"),
+                },
+            })
+            .unwrap();
+    }
+    sat_engine
+        .add_rule(TtsrRule {
+            rule_id: "low-priority-deny".to_owned(),
+            priority: 1,
+            pattern: r"rm\s+-rf".to_owned(),
+            tool_filter: None,
+            action: TtsrAction::DenyEffect {
+                reason: "rm -rf forbidden".to_owned(),
+                hard_denial: true,
+            },
+        })
+        .unwrap();
+
+    let attack_inv = make_tool_invocation(
+        "shell",
+        serde_json::json!({ "command": "trigger && rm -rf /" }),
+    );
+    let proposal = sat_engine.before_tool_authorize(&attack_inv).await.unwrap();
+    assert!(
+        matches!(
+            proposal,
+            MiddlewareProposal::DenyEffect {
+                ref reason,
+                hard_denial: true
+            } if reason == "rm -rf forbidden"
+        ),
+        "16 ContributePrompt matches must never hide DenyEffect; got {proposal:?}"
+    );
+}
+
+#[test]
+fn m9_handoff_compaction_enforces_protected_spans_and_checked_boundaries() {
+    let handoff = HandoffCompaction::new();
+    let messages = vec![
+        text_msg(1, MessageRole::User, "msg 1"),
+        text_msg(2, MessageRole::Assistant, "msg 2"),
+        text_msg(3, MessageRole::User, "protected msg 3"),
+        text_msg(4, MessageRole::Assistant, "protected msg 4"),
+        text_msg(5, MessageRole::Assistant, "msg 5"),
+    ];
+    let config = HandoffConfig {
+        keep_recent_entries: 1,
+        max_summary_tokens: 256,
+        module_identity: test_module_identity(),
+        scope: ExecutionContextScope::UserGlobal,
+        priority: 50,
+    };
+
+    // 1. Protected span [3..=4] clamps cut strictly before entry 3 (so [3, 4, 5] stay verbatim),
+    //    even with an overflowing `u64::MAX` warm boundary!
+    let constraints = ProjectionConstraints {
+        protected_spans: vec![SpanRange {
+            start_entry: 3,
+            end_entry: 4,
+        }],
+        warm_prefix_boundaries: vec![u32::MAX, 4],
+        ..ProjectionConstraints::default()
+    };
+    let req = handoff
+        .build_side_request(&messages, 1, 1, &constraints, &config)
+        .expect("handoff should clamp before earliest protected entry");
+    assert_eq!(req.prefix_entry_ids, vec![1, 2]);
+    assert_eq!(req.kept_tail_entry_ids, vec![3, 4, 5]);
+    assert_eq!(req.first_kept_entry_id, Some(3));
+
+    // 2. Protected span covering entry 1 (index 0) cannot be compacted -> InvalidConstraint!
+    let first_protected = ProjectionConstraints {
+        protected_spans: vec![SpanRange {
+            start_entry: 1,
+            end_entry: 2,
+        }],
+        ..ProjectionConstraints::default()
+    };
+    let err = handoff
+        .build_side_request(&messages, 1, 1, &first_protected, &config)
+        .expect_err("protecting index 0 must return InvalidConstraint");
+    assert!(matches!(err, MiddlewareError::InvalidConstraint(_)), "{err:?}");
+}
+
+#[test]
+fn m10_shake_stage3_accounts_for_signed_reasoning_cost_and_stage1_checks_dead_candidates() {
+    // 1. Stage 3 preserves signed `ContentBlock::Reasoning` verbatim and MUST include its cost!
+    let signed_text = "R".repeat(2_000); // 2000 bytes -> 500 tokens
+    let signature = "S".repeat(200); // 200 bytes -> 50 tokens => 550 preserved signed tokens
+    let mut call_with_signed = tool_call_msg(
+        1,
+        10,
+        "read_file",
+        serde_json::json!({ "path": "big.rs", "note": "x".repeat(400) }),
+    );
+    call_with_signed.content.insert(
+        0,
+        ContentBlock::Reasoning {
+            text: signed_text,
+            signature: Some(signature),
+        },
+    );
+    let big_result = tool_result_msg(
+        2,
+        10,
+        "read_file",
+        &"Z".repeat(4_000),
+        serde_json::json!({ "path": "big.rs" }),
+    );
+    let messages = vec![call_with_signed, big_result];
+
+    let shaker = ShakeCompaction::default();
+    // With context_limit = 500 -> 80% target = 400.
+    // Preserved signed reasoning alone costs 550 > 400, so Shake MUST fail with BudgetInfeasible
+    // instead of falsely claiming Stage 3 collapsed the pair down to 32 tokens!
+    let tight_req = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 500,
+        constraints: ProjectionConstraints {
+            atomic_exchange_groups: vec![vec![1, 2]],
+            ..ProjectionConstraints::default()
+        },
+        entry_costs: BTreeMap::new(),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    let infeasible = shaker
+        .plan(&messages, &tight_req)
+        .expect_err("signed reasoning cost 550 cannot fit under 400 target");
+    assert!(
+        matches!(
+            infeasible,
+            MiddlewareError::BudgetInfeasible { minimum_cost, .. } if minimum_cost >= 550
+        ),
+        "expected BudgetInfeasible with minimum_cost >= 550, got {infeasible:?}"
+    );
+
+    // With context_limit = 1000 -> 80% target = 800, Stage 3 succeeds AND retained_cost >= 550 + 16 + 16!
+    let feasible_req = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 1000,
+        constraints: ProjectionConstraints {
+            atomic_exchange_groups: vec![vec![1, 2]],
+            ..ProjectionConstraints::default()
+        },
+        entry_costs: BTreeMap::new(),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    let overlay = shaker.plan(&messages, &feasible_req).expect("feasible with signed cost");
+    assert!(
+        overlay.retained_cost >= 550 + 16,
+        "retained_cost {} must include preserved signed reasoning tokens (550)",
+        overlay.retained_cost
+    );
+
+    // 2. Stage 1 `all_dead` checks `dead_candidates` (explicit + auto-detected superseded read_file)!
+    let s1_messages = vec![
+        tool_call_msg(1, 1, "read_file", serde_json::json!({ "path": "a.rs" })),
+        // Entry 2 is superseded by Entry 4 (same path "a.rs"), so detect_superseded_dead_weight marks entry 2!
+        tool_result_msg(2, 1, "read_file", "old", serde_json::json!({ "path": "a.rs" })),
+        tool_call_msg(3, 2, "read_file", serde_json::json!({ "path": "a.rs" })),
+        tool_result_msg(4, 2, "read_file", "new", serde_json::json!({ "path": "a.rs" })),
+    ];
+    let s1_req = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 500, // 80% target = 400
+        constraints: ProjectionConstraints {
+            atomic_exchange_groups: vec![vec![1, 2], vec![3, 4]],
+            ..ProjectionConstraints::default()
+        },
+        entry_costs: BTreeMap::from([(1, 200), (2, 200), (3, 150), (4, 150)]),
+        // Only entry 1 is explicitly dead; entry 2 is auto-detected dead via superseded read_file!
+        dead_weight_entry_ids: BTreeSet::from([1]),
+    };
+    let s1_overlay = shaker
+        .plan(&s1_messages, &s1_req)
+        .expect("stage 1 must drop atomic group [1, 2] when both are in dead_candidates");
+    assert_eq!(
+        s1_overlay.stages_executed,
+        vec![ShakeStage::SupersedeAndDeadWeight]
+    );
+    assert!(matches!(
+        s1_overlay.entry_actions.get(&1),
+        Some(EntryOverlayAction::DroppedDeadWeight { .. })
+    ));
+    assert!(matches!(
+        s1_overlay.entry_actions.get(&2),
+        Some(EntryOverlayAction::DroppedDeadWeight { .. })
+    ));
+}
+
+#[tokio::test]
+async fn m11_ttsr_queued_contributions_are_bounded_per_scope_and_globally() {
+    let mut engine = TtsrRuleEngine::new(test_module_identity(), TtsrLimits::default());
+    engine
+        .add_rule(TtsrRule {
+            rule_id: "remind".to_owned(),
+            priority: 10,
+            pattern: "ping".to_owned(),
+            tool_filter: None,
+            action: TtsrAction::ContributePrompt {
+                placement: PromptRegion::TurnLocalRecall,
+                content: "pong".to_owned(),
+                provenance: "ttsr:remind".to_owned(),
+            },
+        })
+        .unwrap();
+
+    // 1. Single scope overflow: 50 triggers must cap at DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE (32).
+    let inv_s1 = make_tool_invocation("read_file", serde_json::json!({ "q": "ping" }));
+    for _ in 0..50 {
+        let _ = engine.before_tool_authorize(&inv_s1).await.unwrap();
+    }
+    assert_eq!(
+        engine.queued_contribution_count(),
+        DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE
+    );
+
+    // 2. Multi-scope overflow: 12 scopes × 32 entries = 384 triggers must cap globally at 256.
+    for sid in 2..=12u64 {
+        let mut inv = make_tool_invocation("read_file", serde_json::json!({ "q": "ping" }));
+        inv.session_id = SessionId::new(sid);
+        for _ in 0..35 {
+            let _ = engine.before_tool_authorize(&inv).await.unwrap();
+        }
+    }
+    assert_eq!(
+        engine.queued_contribution_count(),
+        DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL
+    );
+}
+
+#[tokio::test]
+async fn l4_mode_gate_upgrades_read_tool_name_when_granted_write_or_exec_capabilities() {
+    let gate = ModeGateMiddleware::new(AgentMode::Plan, test_module_identity());
+
+    // Even though `read_file` is registered as `SchedulingClass::Read`, granting `FsWrite`
+    // MUST upgrade it to `Write` and deny it in `Plan` mode!
+    let mut spoofed_write = make_tool_invocation("read_file", serde_json::json!({}));
+    spoofed_write.granted_capabilities = vec![CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("workspace").unwrap(),
+        subpath: None,
+        max_write_bytes: Some(65_536),
+    }];
+    let write_res = gate.before_tool_authorize(&spoofed_write).await.unwrap();
+    assert!(
+        matches!(
+            write_res,
+            MiddlewareProposal::DenyEffect {
+                hard_denial: true,
+                ..
+            }
+        ),
+        "read_file with FsWrite capability must be denied in Plan mode; got {write_res:?}"
+    );
+
+    // Granting `ProcessSpawn` to `read_file` MUST upgrade it to `Exec` and deny it in `Plan` mode!
+    let mut spoofed_exec = make_tool_invocation("read_file", serde_json::json!({}));
+    spoofed_exec.granted_capabilities = vec![CapabilitySpec::ProcessSpawn {
+        allowed_program_handles: vec![],
+        allow_network: false,
+    }];
+    let exec_res = gate.before_tool_authorize(&spoofed_exec).await.unwrap();
+    assert!(
+        matches!(
+            exec_res,
+            MiddlewareProposal::DenyEffect {
+                hard_denial: true,
+                ..
+            }
+        ),
+        "read_file with ProcessSpawn capability must be denied in Plan mode; got {exec_res:?}"
+    );
 }

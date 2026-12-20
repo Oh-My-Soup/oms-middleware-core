@@ -99,13 +99,31 @@ impl HandoffCompaction {
             ));
         }
 
+        // Enforce `constraints.protected_spans`: never include any protected entry inside the
+        // compacted prefix `messages[..cut_idx]`. Clamp `cut_idx` strictly before the earliest
+        // protected entry, or fail with `InvalidConstraint` if index 0 itself is protected.
+        if let Some(earliest_protected_idx) = messages.iter().position(|m| {
+            constraints
+                .protected_spans
+                .iter()
+                .any(|span| m.entry_id >= span.start_entry && m.entry_id <= span.end_entry)
+        }) {
+            if earliest_protected_idx == 0 {
+                return Err(MiddlewareError::InvalidConstraint(
+                    "cannot compact history because the first entry falls within protected_spans"
+                        .to_owned(),
+                ));
+            }
+            cut_idx = cut_idx.min(earliest_protected_idx);
+        }
+
         // Prefer aligning to the largest warm prefix boundary strictly <= `cut_idx` if present
         // and non-zero (keeps the KV cache prefix aligned on provider-advertised boundaries).
         if let Some(aligned) = constraints
             .warm_prefix_boundaries
             .iter()
             .copied()
-            .map(|b| b as usize)
+            .filter_map(|b| usize::try_from(b).ok())
             .filter(|&b| b > 0 && b <= cut_idx)
             .max()
         {

@@ -12,6 +12,7 @@ use oms_sdk::{Middleware, SdkError};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
+use std::collections::VecDeque;
 use std::sync::RwLock;
 
 /// Default maximum rules permitted in a single [`TtsrRuleEngine`].
@@ -26,6 +27,16 @@ pub const DEFAULT_MAX_MATCHES_PER_EVAL: usize = 16;
 /// Default compiled regex size cap (256 KiB).
 pub const DEFAULT_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
+/// Maximum queued prompt contributions retained across all scopes.
+pub const DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL: usize = 256;
+
+/// Maximum queued prompt contributions retained for any single scope.
+pub const DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE: usize = 32;
+
+const fn default_fail_closed_on_truncation() -> bool {
+    true
+}
+
 /// Bounded execution limits for [`TtsrRuleEngine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TtsrLimits {
@@ -33,6 +44,10 @@ pub struct TtsrLimits {
     pub max_input_bytes: usize,
     pub max_matches_per_eval: usize,
     pub regex_size_limit_bytes: usize,
+    /// When `true` (default), `before_tool_authorize` fails closed with `DenyEffect`
+    /// whenever input exceeds `max_input_bytes` (is truncated) and any `DenyEffect` rule is registered.
+    #[serde(default = "default_fail_closed_on_truncation")]
+    pub fail_closed_on_truncation: bool,
 }
 
 impl Default for TtsrLimits {
@@ -42,6 +57,7 @@ impl Default for TtsrLimits {
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
             max_matches_per_eval: DEFAULT_MAX_MATCHES_PER_EVAL,
             regex_size_limit_bytes: DEFAULT_REGEX_SIZE_LIMIT,
+            fail_closed_on_truncation: true,
         }
     }
 }
@@ -101,8 +117,8 @@ pub struct TtsrRuleEngine {
     module_identity: ModuleIdentity,
     limits: TtsrLimits,
     rules: Vec<CompiledTtsrRule>,
-    /// Last triggered prompt contributions (optional cache for `Middleware::contribute_prompt`).
-    queued_contributions: RwLock<Vec<PromptContribution>>,
+    /// Bounded cache of triggered prompt contributions for `Middleware::contribute_prompt`.
+    queued_contributions: RwLock<VecDeque<PromptContribution>>,
 }
 
 impl TtsrRuleEngine {
@@ -113,8 +129,23 @@ impl TtsrRuleEngine {
             module_identity,
             limits,
             rules: Vec::new(),
-            queued_contributions: RwLock::new(Vec::new()),
+            queued_contributions: RwLock::new(VecDeque::new()),
         }
+    }
+
+    /// Returns `true` if at least one [`TtsrAction::DenyEffect`] rule is registered.
+    pub fn has_deny_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|r| matches!(r.rule.action, TtsrAction::DenyEffect { .. }))
+    }
+
+    /// Current number of buffered prompt contributions across all scopes.
+    pub fn queued_contribution_count(&self) -> usize {
+        self.queued_contributions
+            .read()
+            .map(|q| q.len())
+            .unwrap_or(0)
     }
 
     /// Register and compile a [`TtsrRule`], maintaining deterministic `(Reverse(priority), rule_id)` order.
@@ -158,6 +189,9 @@ impl TtsrRuleEngine {
     }
 
     /// Evaluate arbitrary text against all rules with bounded scan length and match count.
+    ///
+    /// Security invariant: ALL [`TtsrAction::DenyEffect`] rules are evaluated FIRST without
+    /// being subject to `max_matches_per_eval` saturation from non-deny rules.
     pub fn evaluate_text(
         &self,
         text: &str,
@@ -169,31 +203,53 @@ impl TtsrRuleEngine {
         let mut proposals = Vec::new();
         let mut prompt_contributions = Vec::new();
 
-        for compiled in &self.rules {
-            if matched_rule_ids.len() >= self.limits.max_matches_per_eval {
-                break;
-            }
+        let matches_filter = |compiled: &CompiledTtsrRule| -> bool {
             if let Some(filter) = &compiled.rule.tool_filter {
                 match tool_id {
-                    Some(tid) if filter.iter().any(|f| f == tid) => {}
-                    _ => continue,
+                    Some(tid) if filter.iter().any(|f| f == tid) => true,
+                    _ => false,
                 }
+            } else {
+                true
             }
-            if !compiled.regex.is_match(bounded) {
+        };
+
+        // Pass 1: Evaluate ALL `DenyEffect` rules first so non-deny matches can NEVER mask a deny rule.
+        for compiled in &self.rules {
+            let TtsrAction::DenyEffect {
+                reason,
+                hard_denial,
+            } = &compiled.rule.action
+            else {
+                continue;
+            };
+            if !matches_filter(compiled) || !compiled.regex.is_match(bounded) {
+                continue;
+            }
+            matched_rule_ids.push(compiled.rule.rule_id.clone());
+            proposals.push(MiddlewareProposal::DenyEffect {
+                reason: reason.clone(),
+                hard_denial: *hard_denial,
+            });
+        }
+
+        // Pass 2: Evaluate non-deny rules bounded by `max_matches_per_eval`.
+        let mut non_deny_matches = 0usize;
+        for compiled in &self.rules {
+            if matches!(compiled.rule.action, TtsrAction::DenyEffect { .. }) {
+                continue;
+            }
+            if non_deny_matches >= self.limits.max_matches_per_eval {
+                break;
+            }
+            if !matches_filter(compiled) || !compiled.regex.is_match(bounded) {
                 continue;
             }
 
+            non_deny_matches += 1;
             matched_rule_ids.push(compiled.rule.rule_id.clone());
             match &compiled.rule.action {
-                TtsrAction::DenyEffect {
-                    reason,
-                    hard_denial,
-                } => {
-                    proposals.push(MiddlewareProposal::DenyEffect {
-                        reason: reason.clone(),
-                        hard_denial: *hard_denial,
-                    });
-                }
+                TtsrAction::DenyEffect { .. } => unreachable!("handled in pass 1"),
                 TtsrAction::ContributePrompt {
                     placement,
                     content,
@@ -269,7 +325,9 @@ impl Middleware for TtsrRuleEngine {
 
         if !eval.prompt_contributions.is_empty() {
             if let Ok(mut guard) = self.queued_contributions.write() {
-                guard.extend(eval.prompt_contributions);
+                for contrib in eval.prompt_contributions {
+                    enqueue_bounded_contribution(&mut guard, contrib);
+                }
             }
         }
 
@@ -281,6 +339,19 @@ impl Middleware for TtsrRuleEngine {
         {
             return Ok(deny.clone());
         }
+
+        // Fail closed when tool arguments exceed `max_input_bytes` while deny rules are active,
+        // preventing padding-past-64KiB evasion of regex deny rules.
+        if self.limits.fail_closed_on_truncation && eval.input_truncated && self.has_deny_rules() {
+            return Ok(MiddlewareProposal::DenyEffect {
+                reason: format!(
+                    "TTSR tool argument payload exceeded max_input_bytes ({}) while deny rules are active (fail-closed)",
+                    self.limits.max_input_bytes
+                ),
+                hard_denial: true,
+            });
+        }
+
         Ok(eval
             .proposals
             .into_iter()
@@ -309,6 +380,27 @@ impl Middleware for TtsrRuleEngine {
         });
         Ok(matching)
     }
+}
+
+fn enqueue_bounded_contribution(
+    queue: &mut VecDeque<PromptContribution>,
+    contrib: PromptContribution,
+) {
+    // Enforce per-scope cap, evicting oldest entries for this scope first.
+    let mut scope_count = queue.iter().filter(|c| c.scope == contrib.scope).count();
+    while scope_count >= DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE {
+        if let Some(pos) = queue.iter().position(|c| c.scope == contrib.scope) {
+            queue.remove(pos);
+            scope_count -= 1;
+        } else {
+            break;
+        }
+    }
+    // Enforce global cap across all scopes, evicting oldest entries overall.
+    while queue.len() >= DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL {
+        queue.pop_front();
+    }
+    queue.push_back(contrib);
 }
 
 fn slice_utf8_bounded(text: &str, max_bytes: usize) -> (&str, bool) {

@@ -327,8 +327,8 @@ impl ShakeCompaction {
             .warm_prefix_boundaries
             .iter()
             .copied()
+            .filter_map(|b| usize::try_from(b).ok())
             .max()
-            .map(|b| b as usize)
             .unwrap_or(0);
 
         // Helper closure ordering candidate entry IDs: cold suffix first (oldest first), then warm prefix (oldest first).
@@ -359,7 +359,7 @@ impl ShakeCompaction {
             let mut dead_candidates: BTreeSet<u64> = req.dead_weight_entry_ids.clone();
             dead_candidates.extend(detect_superseded_dead_weight(messages));
 
-            let ordered_dead = ordered_entry_ids(dead_candidates.into_iter().collect());
+            let ordered_dead = ordered_entry_ids(dead_candidates.iter().copied().collect());
             for eid in ordered_dead {
                 if is_within_budget(retained_cost) {
                     break;
@@ -375,7 +375,7 @@ impl ShakeCompaction {
                     }
                     let group = &atomic_groups[g_idx];
                     let all_dead = group.iter().all(|id| {
-                        req.dead_weight_entry_ids.contains(id)
+                        dead_candidates.contains(id)
                             || matches!(
                                 actions.get(id),
                                 Some(EntryOverlayAction::DroppedDeadWeight { .. })
@@ -448,7 +448,12 @@ impl ShakeCompaction {
                 if old_cost < self.config.structural_min_cost {
                     continue;
                 }
-                let new_cost = self.config.structural_residual_cost.min(old_cost);
+                let signed_cost = signed_reasoning_cost(msg);
+                let new_cost = if signed_cost > 0 {
+                    self.config.structural_residual_cost.saturating_add(signed_cost)
+                } else {
+                    self.config.structural_residual_cost.min(old_cost)
+                };
                 if new_cost >= old_cost {
                     continue;
                 }
@@ -503,16 +508,27 @@ impl ShakeCompaction {
                 if group.is_empty() {
                     continue;
                 }
-                // Check total savings across the entire atomic group before collapsing as one unit.
+                // Check total savings across the entire atomic group before collapsing as one unit,
+                // accurately including preserved signed `ContentBlock::Reasoning` costs that survive collapse!
                 let group_current_cost: u64 = group
                     .iter()
                     .map(|eid| current_costs.get(eid).copied().unwrap_or(0))
                     .sum();
+                let mut per_entry_new_costs: Vec<(u64, u64, u64)> = Vec::with_capacity(group.len());
                 let mut group_new_cost: u64 = 0;
                 for &eid in group {
                     let old_c = current_costs.get(&eid).copied().unwrap_or(0);
-                    group_new_cost = group_new_cost
-                        .saturating_add(self.config.stub_entry_cost.min(old_c));
+                    let signed_c = msg_by_id
+                        .get(&eid)
+                        .map(|m| signed_reasoning_cost(m))
+                        .unwrap_or(0);
+                    let new_c = if signed_c > 0 {
+                        self.config.stub_entry_cost.saturating_add(signed_c)
+                    } else {
+                        self.config.stub_entry_cost.min(old_c)
+                    };
+                    group_new_cost = group_new_cost.saturating_add(new_c);
+                    per_entry_new_costs.push((eid, old_c, new_c));
                 }
                 if group_new_cost >= group_current_cost {
                     continue;
@@ -523,11 +539,10 @@ impl ShakeCompaction {
                     "[atomic exchange entries {:?} collapsed into stub pair by shake stage 3]",
                     group
                 );
-                for &eid in group {
-                    let old_c = current_costs.get(&eid).copied().unwrap_or(0);
-                    let new_c = self.config.stub_entry_cost.min(old_c);
+                let group_saved = group_current_cost - group_new_cost;
+                retained_cost = retained_cost.saturating_sub(u128::from(group_saved));
+                for (eid, old_c, new_c) in per_entry_new_costs {
                     let saved = old_c.saturating_sub(new_c);
-                    retained_cost = retained_cost.saturating_sub(u128::from(saved));
                     current_costs.insert(eid, new_c);
                     actions.insert(
                         eid,
@@ -571,7 +586,12 @@ impl ShakeCompaction {
                     continue;
                 }
                 let old_cost = current_costs.get(&eid).copied().unwrap_or(0);
-                let new_cost = self.config.prose_residual_cost.min(old_cost);
+                let signed_cost = signed_reasoning_cost(msg);
+                let new_cost = if signed_cost > 0 {
+                    self.config.prose_residual_cost.saturating_add(signed_cost)
+                } else {
+                    self.config.prose_residual_cost.min(old_cost)
+                };
                 if new_cost >= old_cost {
                     continue;
                 }
@@ -632,6 +652,27 @@ impl ShakeCompaction {
 // ============================================================================
 // Internal Pure Helpers
 // ============================================================================
+
+/// Token cost attributable to preserved signed `ContentBlock::Reasoning { signature: Some(_), .. }`
+/// blocks that cannot be altered or stripped during compaction.
+fn signed_reasoning_cost(msg: &CanonicalMessage) -> u64 {
+    let mut bytes: u64 = 0;
+    for block in &msg.content {
+        if let ContentBlock::Reasoning {
+            text,
+            signature: Some(sig),
+        } = block
+        {
+            bytes = bytes.saturating_add(text.len() as u64);
+            bytes = bytes.saturating_add(sig.len() as u64);
+        }
+    }
+    if bytes == 0 {
+        0
+    } else {
+        bytes.div_ceil(4)
+    }
+}
 
 /// Deterministic integer token cost estimator (zero floats): `ceil(bytes / 4) + 8`.
 pub fn estimate_message_cost(msg: &CanonicalMessage) -> u64 {

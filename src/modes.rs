@@ -171,40 +171,47 @@ impl ModeGateMiddleware {
         }
     }
 
-    fn classify_invocation(&self, invocation: &ToolInvocation) -> SchedulingClass {
-        let guard = self.state.read().expect("mode gate lock not poisoned");
-        if let Some(&class) = guard.tool_classes.get(&invocation.tool_id) {
-            return class;
-        }
-        // Infer from granted capabilities if present; otherwise fail closed as Exec!
-        if !invocation.granted_capabilities.is_empty() {
-            if invocation
-                .granted_capabilities
-                .iter()
-                .any(|c| matches!(c, CapabilitySpec::ProcessSpawn { .. }))
-            {
-                return SchedulingClass::Exec;
-            }
-            if invocation
-                .granted_capabilities
-                .iter()
-                .any(|c| matches!(c, CapabilitySpec::FsWrite { .. }))
-            {
-                return SchedulingClass::Write;
-            }
-            if invocation.granted_capabilities.iter().all(|c| {
+    fn classify_invocation_locked(
+        state: &ModeGateState,
+        invocation: &ToolInvocation,
+    ) -> SchedulingClass {
+        let base_class = if let Some(&class) = state.tool_classes.get(&invocation.tool_id) {
+            class
+        } else if !invocation.granted_capabilities.is_empty()
+            && invocation.granted_capabilities.iter().all(|c| {
                 matches!(
                     c,
                     CapabilitySpec::FsRead { .. }
                         | CapabilitySpec::SessionRead { .. }
                         | CapabilitySpec::ArtifactRead { .. }
                 )
-            }) {
-                return SchedulingClass::Read;
-            }
+            })
+        {
+            SchedulingClass::Read
+        } else {
+            // Fail closed for unrecognized tools in restricted modes.
+            SchedulingClass::Exec
+        };
+
+        // Always upgrade inferred scheduling class when granted capabilities include
+        // `ProcessSpawn` or `FsWrite`, even if `tool_id` matches a built-in read name!
+        if invocation
+            .granted_capabilities
+            .iter()
+            .any(|c| matches!(c, CapabilitySpec::ProcessSpawn { .. }))
+        {
+            return SchedulingClass::Exec;
         }
-        // Fail closed for unrecognized tools in restricted modes.
-        SchedulingClass::Exec
+        if invocation
+            .granted_capabilities
+            .iter()
+            .any(|c| matches!(c, CapabilitySpec::FsWrite { .. }))
+            && base_class == SchedulingClass::Read
+        {
+            return SchedulingClass::Write;
+        }
+
+        base_class
     }
 }
 
@@ -218,8 +225,22 @@ impl Middleware for ModeGateMiddleware {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<MiddlewareProposal, SdkError> {
-        let mode = self.mode();
-        let class = self.classify_invocation(invocation);
+        let (mode, class, signal) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| SdkError::Internal("mode gate lock poisoned".into()))?;
+            let mode = guard.mode;
+            let class = Self::classify_invocation_locked(&guard, invocation);
+            let checklist_present = guard.prewalk_checklist_items > 0;
+            let signal = PrewalkTransitionSignal {
+                checklist_present,
+                checklist_item_count: guard.prewalk_checklist_items,
+                ready_to_transition: mode == AgentMode::Prewalk && checklist_present,
+                suggested_next_mode: guard.prewalk_target_mode,
+            };
+            (mode, class, signal)
+        };
 
         match mode {
             AgentMode::Plan => match class {
@@ -234,34 +255,31 @@ impl Middleware for ModeGateMiddleware {
                     })
                 }
             },
-            AgentMode::Prewalk => {
-                let signal = self.prewalk_signal();
-                match class {
-                    SchedulingClass::Read => Ok(MiddlewareProposal::AllowUnchanged),
-                    SchedulingClass::Write | SchedulingClass::Exec => {
-                        if signal.ready_to_transition {
-                            Ok(MiddlewareProposal::DenyEffect {
-                                reason: format!(
-                                    "Prewalk checklist is ready ({} items); transition from Prewalk to {:?} before running {:?} tool `{}`",
-                                    signal.checklist_item_count,
-                                    signal.suggested_next_mode,
-                                    class,
-                                    invocation.tool_id
-                                ),
-                                hard_denial: false,
-                            })
-                        } else {
-                            Ok(MiddlewareProposal::DenyEffect {
-                                reason: format!(
-                                    "Prewalk mode denies {:?} tool `{}` until a plan checklist exists",
-                                    class, invocation.tool_id
-                                ),
-                                hard_denial: true,
-                            })
-                        }
+            AgentMode::Prewalk => match class {
+                SchedulingClass::Read => Ok(MiddlewareProposal::AllowUnchanged),
+                SchedulingClass::Write | SchedulingClass::Exec => {
+                    if signal.ready_to_transition {
+                        Ok(MiddlewareProposal::DenyEffect {
+                            reason: format!(
+                                "Prewalk checklist is ready ({} items); transition from Prewalk to {:?} before running {:?} tool `{}`",
+                                signal.checklist_item_count,
+                                signal.suggested_next_mode,
+                                class,
+                                invocation.tool_id
+                            ),
+                            hard_denial: false,
+                        })
+                    } else {
+                        Ok(MiddlewareProposal::DenyEffect {
+                            reason: format!(
+                                "Prewalk mode denies {:?} tool `{}` until a plan checklist exists",
+                                class, invocation.tool_id
+                            ),
+                            hard_denial: true,
+                        })
                     }
                 }
-            }
+            },
             AgentMode::Normal | AgentMode::Goal => Ok(MiddlewareProposal::AllowUnchanged),
         }
     }
@@ -272,8 +290,21 @@ impl Middleware for ModeGateMiddleware {
         _branch_id: BranchId,
         scope: &ExecutionContextScope,
     ) -> Result<Vec<PromptContribution>, SdkError> {
-        let mode = self.mode();
-        let signal = self.prewalk_signal();
+        let (mode, signal) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| SdkError::Internal("mode gate lock poisoned".into()))?;
+            let mode = guard.mode;
+            let checklist_present = guard.prewalk_checklist_items > 0;
+            let signal = PrewalkTransitionSignal {
+                checklist_present,
+                checklist_item_count: guard.prewalk_checklist_items,
+                ready_to_transition: mode == AgentMode::Prewalk && checklist_present,
+                suggested_next_mode: guard.prewalk_target_mode,
+            };
+            (mode, signal)
+        };
 
         let (id_suffix, text) = match mode {
             AgentMode::Normal => return Ok(Vec::new()),

@@ -39,7 +39,8 @@ pub use snapcompact::{
 };
 pub use ttsr::{
     TtsrAction, TtsrEvaluation, TtsrLimits, TtsrRule, TtsrRuleEngine, DEFAULT_MAX_INPUT_BYTES,
-    DEFAULT_MAX_MATCHES_PER_EVAL, DEFAULT_MAX_RULES, DEFAULT_REGEX_SIZE_LIMIT,
+    DEFAULT_MAX_MATCHES_PER_EVAL, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE,
+    DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL, DEFAULT_MAX_RULES, DEFAULT_REGEX_SIZE_LIMIT,
 };
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.
