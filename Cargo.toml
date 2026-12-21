@@ -3,8 +3,9 @@ name = "oms-middleware-core"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.100.1"
-license = "MIT OR Apache-2.0"
-description = "Core OMS v2 Slot 5 middleware: 4-stage surgical ShakeCompaction, HandoffCompaction, SnapcompactPlanner, TtsrRuleEngine, and ModeGateMiddleware (RFC-0001 §4.4 Slot 5, R15)"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-middleware-core"
+description = "Mode gate, compaction and stream rule middleware for OMS"
 
 [dependencies]
 async-trait = "0.1"
