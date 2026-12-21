@@ -28,8 +28,10 @@ pub use handoff::{
 };
 pub use modes::{AgentMode, ModeGateMiddleware, PrewalkTransitionSignal};
 pub use shake::{
-    estimate_message_cost, fits_hysteresis_budget, hysteresis_target_budget, CompactionOverlay,
-    EntryOverlayAction, ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage,
+    estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
+    estimate_transcript_tokens, fits_hysteresis_budget, hysteresis_target_budget,
+    should_trigger_compaction, CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeConfig,
+    ShakeRequest, ShakeStage,
 };
 pub use snapcompact::{
     is_cjk_or_wide_char, FrameQualityTier, PlannedFrame, ProviderFamily, SnapShape,

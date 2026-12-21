@@ -8,6 +8,7 @@ description = "Core OMS v2 Slot 5 middleware: 4-stage surgical ShakeCompaction, 
 
 [dependencies]
 async-trait = "0.1"
+oms-compaction-kernel = { path = "../oms-engine/crates/oms-compaction-kernel" }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 regex = "1"

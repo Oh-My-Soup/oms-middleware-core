@@ -12,12 +12,14 @@ use oms_contracts::{
     TrustClass, TurnId,
 };
 use oms_middleware_core::{
-    fits_hysteresis_budget, module_manifest_toml, AgentMode, EntryOverlayAction, FrameQualityTier,
-    HandoffCompaction, HandoffConfig, MiddlewareError, ModeGateMiddleware, ProviderFamily,
-    ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage, SnapShape, SnapcompactConfig,
-    SnapcompactPlanner, TtsrAction, TtsrLimits, TtsrRule, TtsrRuleEngine,
-    DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL,
-    HQ_HEAD_FRAMES, HQ_TAIL_FRAMES, MAX_FRAMES_DEFAULT, MODULE_ID,
+    estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
+    estimate_transcript_tokens, fits_hysteresis_budget, module_manifest_toml,
+    should_trigger_compaction, AgentMode, EntryOverlayAction, FrameQualityTier, HandoffCompaction,
+    HandoffConfig, MiddlewareError, ModeGateMiddleware, ProviderFamily, ShakeCompaction,
+    ShakeConfig, ShakeRequest, ShakeStage, SnapShape, SnapcompactConfig, SnapcompactPlanner,
+    TtsrAction, TtsrLimits, TtsrRule, TtsrRuleEngine, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE,
+    DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL, HQ_HEAD_FRAMES, HQ_TAIL_FRAMES, MAX_FRAMES_DEFAULT,
+    MODULE_ID,
 };
 use oms_sdk::Middleware;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1106,4 +1108,246 @@ async fn l4_mode_gate_upgrades_read_tool_name_when_granted_write_or_exec_capabil
         ),
         "read_file with ProcessSpawn capability must be denied in Plan mode; got {exec_res:?}"
     );
+}
+
+// ============================================================================
+// Astra 6.3 Remediation Regression Tests (H28, H30)
+// ============================================================================
+
+#[test]
+fn h28_h30_shake_large_ascii_prose_accurate_cost_and_stage_escalation() {
+    let shaker = ShakeCompaction::default();
+    // Protected system prompt (~80 tokens = ~288 bytes + 8)
+    let protected_sys = text_msg(1, MessageRole::System, &"S".repeat(288));
+    let sys_tokens = estimate_message_tokens(&protected_sys);
+    assert_eq!(sys_tokens, 80);
+    assert_eq!(
+        estimate_block_tokens(&protected_sys.content[0]) + 8,
+        estimate_message_cost(&protected_sys)
+    );
+
+    // Large ASCII prose message (~2,000 bytes -> 508 tokens)
+    let large_prose = text_msg(
+        2,
+        MessageRole::Assistant,
+        &"The verification kernel enforces exact integer hysteresis bounds without floats. "
+            .repeat(26),
+    );
+    let messages = vec![protected_sys, large_prose];
+    let initial_tokens = estimate_transcript_tokens(&messages);
+    assert!(initial_tokens > 500);
+
+    // Case A: Budget = 240 (80% target = 192).
+    // Stage 2's actual 240-char + marker excerpt costs ~83 tokens -> 80 + 83 = 163 <= 192.
+    assert!(should_trigger_compaction(initial_tokens, 240));
+    let req_stage2 = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 240,
+        constraints: ProjectionConstraints {
+            protected_spans: vec![SpanRange {
+                start_entry: 1,
+                end_entry: 1,
+            }],
+            ..ProjectionConstraints::default()
+        },
+        entry_costs: BTreeMap::new(),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    let overlay_s2 = shaker
+        .plan(&messages, &req_stage2)
+        .expect("stage 2 fits 240 context limit");
+    let proj_s2 = overlay_s2.apply(&messages);
+    let actual_s2 = estimate_transcript_tokens(&proj_s2);
+    assert_eq!(
+        overlay_s2.retained_cost, actual_s2,
+        "H28: planned retained_cost must equal actual projected token cost (never hard-coded 32)"
+    );
+    assert!(
+        actual_s2 > sys_tokens + 32,
+        "Stage 2 real projected cost ({actual_s2}) must reflect actual ~240-char excerpt, not fake 32"
+    );
+    assert!(5u128 * u128::from(actual_s2) <= 4u128 * 240u128);
+    assert!(fits_hysteresis_budget(actual_s2, 240));
+    assert!(!should_trigger_compaction(actual_s2, 240));
+
+    // Case B: Tighter budget = 160 (80% target = 128).
+    // Previously, the fake 32-token Stage 2 guess computed 80 + 32 = 112 <= 128 and stopped at
+    // Stage 2, even though actual projected cost was 80 + 83 = 163 > 160 (exceeded 100% limit!).
+    // Now Stage 2 sees real 163 > 128 and automatically escalates to Stage 4 (80 + 41 = 121 <= 128)!
+    let req_escalate = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 160,
+        constraints: ProjectionConstraints {
+            protected_spans: vec![SpanRange {
+                start_entry: 1,
+                end_entry: 1,
+            }],
+            ..ProjectionConstraints::default()
+        },
+        entry_costs: BTreeMap::new(),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    let overlay_s4 = shaker
+        .plan(&messages, &req_escalate)
+        .expect("must escalate to Stage 4 and satisfy 80% budget of 160");
+    assert!(
+        overlay_s4.stages_executed.contains(&ShakeStage::DeepProseTrim),
+        "must escalate from Stage 2 to Stage 4 when real Stage 2 excerpt exceeds 80% target"
+    );
+    let proj_s4 = overlay_s4.apply(&messages);
+    let actual_s4 = estimate_transcript_tokens(&proj_s4);
+    assert_eq!(overlay_s4.retained_cost, actual_s4);
+    assert!(
+        5u128 * u128::from(actual_s4) <= 4u128 * 160u128,
+        "actual projected tokens ({actual_s4}) must satisfy 5 * actual <= 4 * 160"
+    );
+    assert!(!should_trigger_compaction(actual_s4, 160));
+
+    // Case C: Impossibly tight budget = 140 (80% target = 112).
+    // Protected (80) + Stage 4 minimum excerpt (~41) = ~121 > 112 -> must fail closed as BudgetInfeasible!
+    let req_infeasible = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 140,
+        constraints: ProjectionConstraints {
+            protected_spans: vec![SpanRange {
+                start_entry: 1,
+                end_entry: 1,
+            }],
+            ..ProjectionConstraints::default()
+        },
+        entry_costs: BTreeMap::new(),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    let err = shaker
+        .plan(&messages, &req_infeasible)
+        .expect_err("must return BudgetInfeasible when actual projected cost exceeds 80% budget");
+    assert!(
+        matches!(
+            err,
+            MiddlewareError::BudgetInfeasible {
+                minimum_cost,
+                context_limit: 140,
+                target_budget: 112
+            } if minimum_cost > 112
+        ),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_budget() {
+    let shaker = ShakeCompaction::default();
+
+    // Multi-block message with 8 separate ContentBlock::Text blocks (each 120 chars = 960 chars total).
+    let multi_text_msg = CanonicalMessage {
+        entry_id: 1,
+        parent_entry_id: None,
+        turn_id: TurnId::new(1),
+        role: MessageRole::Assistant,
+        content: (0..8)
+            .map(|i| ContentBlock::Text {
+                text: format!(
+                    "Block {i}: {}",
+                    "deterministic multi-block payload text ".repeat(3)
+                ),
+            })
+            .collect(),
+        created_at_unix_ms: 1_700_000_000_001,
+        injection_receipts: Vec::new(),
+    };
+
+    // Multi-block message mixing Text + TWO ToolResult blocks (must preserve both LogicalCallIds
+    // while NEVER duplicating the combined excerpt across every block!).
+    let multi_mixed_msg = CanonicalMessage {
+        entry_id: 2,
+        parent_entry_id: Some(1),
+        turn_id: TurnId::new(2),
+        role: MessageRole::Tool,
+        content: vec![
+            ContentBlock::Text {
+                text: "Summary header before tool outputs: ".to_owned() + &"H".repeat(300),
+            },
+            ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::new(50),
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name: "read_file".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput::text("A".repeat(800)),
+                },
+            }),
+            ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::new(51),
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name: "read_file".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput::text("B".repeat(800)),
+                },
+            }),
+        ],
+        created_at_unix_ms: 1_700_000_000_002,
+        injection_receipts: Vec::new(),
+    };
+
+    let messages = vec![multi_text_msg, multi_mixed_msg];
+    let context_limit = 320; // 80% target = 256; initial cost is ~760 tokens!
+    assert!(should_trigger_compaction(
+        estimate_transcript_tokens(&messages),
+        context_limit
+    ));
+
+    let req = ShakeRequest {
+        source_revision: 3,
+        current_revision: 3,
+        context_limit,
+        constraints: ProjectionConstraints::default(),
+        entry_costs: BTreeMap::new(),
+        dead_weight_entry_ids: BTreeSet::new(),
+    };
+    let overlay = shaker
+        .plan(&messages, &req)
+        .expect("multi-block compaction must succeed");
+    let projected = overlay.apply(&messages);
+
+    // 1. Entry 1 (8 Text blocks) MUST collapse to strictly 1 Text block (ZERO duplication!).
+    let p1 = projected.iter().find(|m| m.entry_id == 1).unwrap();
+    let p1_text_blocks = p1
+        .content
+        .iter()
+        .filter(|b| matches!(b, ContentBlock::Text { .. }))
+        .count();
+    assert_eq!(
+        p1_text_blocks, 1,
+        "H28: 8 Text blocks must project to 1 excerpt block, not 8 duplicates; got {:?}",
+        p1.content
+    );
+
+    // 2. Entry 2 (Text + 2 ToolResults) MUST keep both LogicalCallIds and emit the excerpt ONCE!
+    let p2 = projected.iter().find(|m| m.entry_id == 2).unwrap();
+    let p2_serialized = serde_json::to_string(&p2.content).unwrap();
+    let excerpt_occurrences = p2_serialized.matches("structurally trimmed by shake stage 2").count();
+    assert!(
+        excerpt_occurrences <= 1,
+        "H28: combined excerpt must appear at most once in multi-block message; found {excerpt_occurrences} in {p2_serialized}"
+    );
+    let call_ids: Vec<LogicalCallId> = p2
+        .content
+        .iter()
+        .filter_map(|b| match b {
+            ContentBlock::ToolResult(r) => Some(r.logical_call_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(call_ids, vec![LogicalCallId::new(50), LogicalCallId::new(51)]);
+
+    // 3. Actual projected transcript cost matches overlay.retained_cost and obeys 80% budget!
+    let actual_cost = estimate_transcript_tokens(&projected);
+    assert_eq!(actual_cost, overlay.retained_cost);
+    assert!(5u128 * u128::from(actual_cost) <= 4u128 * u128::from(context_limit));
+    assert!(fits_hysteresis_budget(actual_cost, context_limit));
+    assert!(!should_trigger_compaction(actual_cost, context_limit));
 }

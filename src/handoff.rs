@@ -2,13 +2,17 @@
 //! `CompactionEpoch` summary boundaries (RFC-0001 §4.4 Slot 2 & Slot 5).
 
 use crate::error::MiddlewareError;
+use oms_compaction_kernel::{
+    find_valid_middle_cut as kernel_find_valid_middle_cut,
+    is_valid_exchange_cut as kernel_is_valid_exchange_cut, ShakeSpanItem,
+};
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentDigest, ExecutionContextScope, ModuleIdentity,
     ProjectionConstraints, PromptContribution, PromptPrefixFingerprint, PromptRegion, SpanRange,
     TrustClass,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Default prompt appended at the tail of the active cached prefix during a side-request handoff.
 pub const DEFAULT_HANDOFF_PROMPT: &str = "Summarize the preceding session history into a concise, factual compaction handoff covering completed work, active constraints, key file paths, and pending tasks. Do not invoke tools.";
@@ -130,13 +134,17 @@ impl HandoffCompaction {
             cut_idx = aligned;
         }
 
-        // Never cut across the middle of an atomic exchange group: slide cut_idx backward
-        // if an atomic group straddles `cut_idx - 1` and `cut_idx`.
-        while cut_idx > 0 && cut_splits_atomic_group(messages, cut_idx, constraints) {
-            cut_idx -= 1;
-        }
-
-        if cut_idx == 0 {
+        // Never cut across the middle of an atomic exchange group: use the Verus-verified
+        // `oms_compaction_kernel::find_valid_middle_cut` scanning `[1..=cut_idx]` backward
+        // so protected entries (`>= earliest_protected_idx`) are never included in the prefix
+        // and no atomic exchange group is ever split.
+        let span_items = build_handoff_span_items(messages, constraints);
+        cut_idx = kernel_find_valid_middle_cut(&span_items, 1, cut_idx, cut_idx).map_err(|_| {
+            MiddlewareError::InvalidConstraint(
+                "cannot find a handoff cut without splitting an atomic exchange group".to_owned(),
+            )
+        })?;
+        if cut_idx == 0 || !kernel_is_valid_exchange_cut(&span_items, cut_idx) {
             return Err(MiddlewareError::InvalidConstraint(
                 "cannot find a handoff cut without splitting an atomic exchange group".to_owned(),
             ));
@@ -219,20 +227,58 @@ impl HandoffCompaction {
     }
 }
 
-fn cut_splits_atomic_group(
+fn build_handoff_span_items(
     messages: &[CanonicalMessage],
-    cut_idx: usize,
     constraints: &ProjectionConstraints,
-) -> bool {
-    if cut_idx == 0 || cut_idx >= messages.len() {
-        return false;
+) -> Vec<ShakeSpanItem> {
+    let valid_ids: BTreeSet<u64> = messages.iter().map(|m| m.entry_id).collect();
+    let mut merged: Vec<BTreeSet<u64>> = Vec::new();
+    for group in &constraints.atomic_exchange_groups {
+        let mut combined: BTreeSet<u64> = group
+            .iter()
+            .copied()
+            .filter(|id| valid_ids.contains(id))
+            .collect();
+        if combined.is_empty() {
+            continue;
+        }
+        let mut i = 0;
+        while i < merged.len() {
+            if merged[i].iter().any(|id| combined.contains(id)) {
+                let other = merged.remove(i);
+                combined.extend(other);
+            } else {
+                i += 1;
+            }
+        }
+        merged.push(combined);
     }
-    let left_ids: BTreeSet<u64> = messages[..cut_idx].iter().map(|m| m.entry_id).collect();
-    let right_ids: BTreeSet<u64> = messages[cut_idx..].iter().map(|m| m.entry_id).collect();
 
-    constraints.atomic_exchange_groups.iter().any(|group| {
-        let has_left = group.iter().any(|id| left_ids.contains(id));
-        let has_right = group.iter().any(|id| right_ids.contains(id));
-        has_left && has_right
-    })
+    let mut entry_to_gid: BTreeMap<u64, u64> = BTreeMap::new();
+    for (idx, group) in merged.iter().enumerate() {
+        let gid = (idx as u64) + 1;
+        for &eid in group {
+            entry_to_gid.insert(eid, gid);
+        }
+    }
+
+    messages
+        .iter()
+        .enumerate()
+        .map(|(turn_idx, msg)| {
+            let protected = constraints
+                .protected_spans
+                .iter()
+                .any(|span| msg.entry_id >= span.start_entry && msg.entry_id <= span.end_entry);
+            ShakeSpanItem {
+                turn_idx,
+                exchange_group_id: entry_to_gid.get(&msg.entry_id).copied().unwrap_or(0),
+                protected,
+                base_tokens: 1,
+                stage1_tokens: 1,
+                stage2_tokens: 1,
+                stage3_tokens: 1,
+            }
+        })
+        .collect()
 }
