@@ -1,7 +1,7 @@
 //! Cache-friendly side-request handoff compaction (`HandoffCompaction`) emitting immutable
 //! `CompactionEpoch` summary boundaries (RFC-0001 §4.4 Slot 2 & Slot 5).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use oms_compaction_kernel::{
     ShakeSpanItem, find_valid_middle_cut as kernel_find_valid_middle_cut,
@@ -14,7 +14,7 @@ use oms_contracts::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::error::MiddlewareError;
+use crate::{error::MiddlewareError, shake::collect_atomic_groups};
 
 /// Default prompt appended at the tail of the active cached prefix during a side-request handoff.
 pub const DEFAULT_HANDOFF_PROMPT: &str = "Summarize the preceding session history into a concise, factual compaction handoff covering completed work, active constraints, key file paths, and pending tasks. Do not invoke tools.";
@@ -75,7 +75,8 @@ impl HandoffCompaction {
     ///
     /// Guarantees:
     /// - Rejects stale revisions (`source_revision != current_revision`).
-    /// - Never splits an atomic exchange group declared in `constraints.atomic_exchange_groups`.
+    /// - Never splits an atomic exchange group declared in `constraints.atomic_exchange_groups`,
+    ///   or a tool call from its result (matched by `LogicalCallId`, whether declared or not).
     /// - Aligns cleanly to `constraints.warm_prefix_boundaries` when a warm boundary falls
     ///   inside the summarizable prefix.
     /// - Computes a deterministic [`PromptPrefixFingerprint`] over the immutable prefix.
@@ -247,33 +248,13 @@ fn build_handoff_span_items(
     messages: &[CanonicalMessage],
     constraints: &ProjectionConstraints,
 ) -> Vec<ShakeSpanItem> {
-    let valid_ids: BTreeSet<u64> = messages.iter().map(|msg| msg.entry_id).collect();
-    let mut merged: Vec<BTreeSet<u64>> = Vec::new();
-    for group in &constraints.atomic_exchange_groups {
-        let mut combined: BTreeSet<u64> = group
-            .iter()
-            .copied()
-            .filter(|id| valid_ids.contains(id))
-            .collect();
-        if combined.is_empty() {
-            continue;
-        }
-        let mut i = 0;
-        while let Some(existing) = merged.get(i) {
-            if existing.iter().any(|id| combined.contains(id)) {
-                let other = merged.remove(i);
-                combined.extend(other);
-            } else {
-                i += 1;
-            }
-        }
-        merged.push(combined);
-    }
-
     let mut entry_to_gid: BTreeMap<u64, u64> = BTreeMap::new();
-    for (idx, group) in merged.iter().enumerate() {
+    for (idx, group) in collect_atomic_groups(messages, constraints)
+        .into_iter()
+        .enumerate()
+    {
         let gid = (idx as u64) + 1;
-        for &eid in group {
+        for eid in group {
             entry_to_gid.insert(eid, gid);
         }
     }

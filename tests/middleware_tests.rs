@@ -484,6 +484,64 @@ fn handoff_builds_cache_friendly_side_request_and_emits_compaction_epoch() {
     assert_eq!(boundary.prompt_contribution.estimated_cost, 48);
 }
 
+#[test]
+fn handoff_keeps_undeclared_tool_call_and_result_together() {
+    let handoff = HandoffCompaction::new();
+    let config = HandoffConfig {
+        keep_recent_entries: 2,
+        max_summary_tokens: 512,
+        module_identity: test_module_identity(),
+        scope: ExecutionContextScope::UserGlobal,
+        priority: 50,
+    };
+    let undeclared = ProjectionConstraints::default();
+    let call = |entry_id| {
+        tool_call_msg(
+            entry_id,
+            1,
+            "read_file",
+            serde_json::json!({ "path": "lib.rs" }),
+        )
+    };
+    let result = |entry_id| {
+        tool_result_msg(
+            entry_id,
+            1,
+            "read_file",
+            "pub fn ok() {}",
+            serde_json::json!({}),
+        )
+    };
+
+    // Keeping two entries would cut between the call (3) and its result (4).
+    let messages = vec![
+        text_msg(1, MessageRole::User, "Start project"),
+        text_msg(2, MessageRole::Assistant, "Reading files"),
+        call(3),
+        result(4),
+        text_msg(5, MessageRole::Assistant, "Latest reply"),
+    ];
+    let side_req = handoff
+        .build_side_request(&messages, 1, 1, &undeclared, &config)
+        .expect("the cut moves before the call");
+    assert_eq!(side_req.prefix_entry_ids, vec![1, 2]);
+    assert_eq!(side_req.kept_tail_entry_ids, vec![3, 4, 5]);
+
+    // With the call first, no cut keeps the pair together.
+    let messages = vec![
+        call(1),
+        result(2),
+        text_msg(3, MessageRole::Assistant, "Latest reply"),
+    ];
+    let err = handoff
+        .build_side_request(&messages, 1, 1, &undeclared, &config)
+        .expect_err("the only cut would split the pair");
+    assert!(
+        matches!(err, MiddlewareError::InvalidConstraint(_)),
+        "{err:?}"
+    );
+}
+
 // ============================================================================
 // 3. SnapcompactPlanner Tests
 // ============================================================================

@@ -1015,7 +1015,7 @@ fn project_message_for_action(
 
 /// Merge explicit `constraints.atomic_exchange_groups` with auto-paired `(ToolCall, ToolResult)`
 /// entries matching by `LogicalCallId`.
-fn collect_atomic_groups(
+pub(crate) fn collect_atomic_groups(
     messages: &[CanonicalMessage],
     constraints: &ProjectionConstraints,
 ) -> Vec<Vec<u64>> {
