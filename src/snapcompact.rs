@@ -41,7 +41,7 @@ pub enum ProviderFamily {
 pub enum SnapShape {
     /// Anthropic legible grid (`11on16-bw`: 11px advance × 16px pitch @ 1568px).
     Anthropic11x16Bw,
-    /// OpenAI / Google legible grid (`8on22-bw`: 8px advance × 22px pitch @ 1568px).
+    /// `OpenAI` / Google legible grid (`8on22-bw`: 8px advance × 22px pitch @ 1568px).
     OpenAiGoogle8x22Bw,
     /// Wide-glyph CJK grid (`cjk16-bw`: 16px advance × 22px pitch @ 1568px).
     Cjk16Bw,
@@ -230,7 +230,7 @@ impl SnapcompactPlanner {
             .unwrap_or(dense_geom.chars_per_frame)
             .max(1);
 
-        let max_frames_cap = self.config.max_frames.min(MAX_FRAMES_DEFAULT).max(1);
+        let max_frames_cap = self.config.max_frames.clamp(1, MAX_FRAMES_DEFAULT);
         let byte_budget = self.config.byte_budget;
 
         let char_len = text.chars().count();
@@ -331,14 +331,14 @@ impl SnapcompactPlanner {
         // Evict oldest middle frames first to preserve both HQ head and HQ tail edges;
         // if still over budget, evict oldest remaining frames so newest tail survives.
         let initial_count = raw_frames.len();
-        let mut total_bytes: u64 = raw_frames.iter().map(|f| f.estimated_bytes).sum();
+        let mut total_bytes: u64 = raw_frames.iter().map(|frame| frame.estimated_bytes).sum();
 
         while raw_frames.len() > max_frames_cap
             || (total_bytes > byte_budget && raw_frames.len() > 1)
         {
             let evict_idx = raw_frames
                 .iter()
-                .position(|f| f.tier == FrameQualityTier::DenseMiddle)
+                .position(|frame| frame.tier == FrameQualityTier::DenseMiddle)
                 .unwrap_or(0);
             let removed = raw_frames.remove(evict_idx);
             total_bytes = total_bytes.saturating_sub(removed.estimated_bytes);

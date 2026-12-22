@@ -137,15 +137,14 @@ impl TtsrRuleEngine {
     pub fn has_deny_rules(&self) -> bool {
         self.rules
             .iter()
-            .any(|r| matches!(r.rule.action, TtsrAction::DenyEffect { .. }))
+            .any(|compiled| matches!(compiled.rule.action, TtsrAction::DenyEffect { .. }))
     }
 
     /// Current number of buffered prompt contributions across all scopes.
     pub fn queued_contribution_count(&self) -> usize {
         self.queued_contributions
             .read()
-            .map(|q| q.len())
-            .unwrap_or(0)
+            .map_or(0, |queue| queue.len())
     }
 
     /// Register and compile a [`TtsrRule`], maintaining deterministic `(Reverse(priority), rule_id)` order.
@@ -161,7 +160,11 @@ impl TtsrRuleEngine {
                 reason: "rule_id must not be empty".to_owned(),
             });
         }
-        if self.rules.iter().any(|r| r.rule.rule_id == rule.rule_id) {
+        if self
+            .rules
+            .iter()
+            .any(|compiled| compiled.rule.rule_id == rule.rule_id)
+        {
             return Err(MiddlewareError::InvalidRule {
                 rule_id: rule.rule_id,
                 reason: "duplicate rule_id".to_owned(),
@@ -172,22 +175,25 @@ impl TtsrRuleEngine {
             .size_limit(self.limits.regex_size_limit_bytes)
             .dfa_size_limit(self.limits.regex_size_limit_bytes)
             .build()
-            .map_err(|e| MiddlewareError::InvalidRule {
+            .map_err(|error| MiddlewareError::InvalidRule {
                 rule_id: rule.rule_id.clone(),
-                reason: format!("regex compilation failed: {e}"),
+                reason: format!("regex compilation failed: {error}"),
             })?;
 
         self.rules.push(CompiledTtsrRule { rule, regex });
-        self.rules.sort_by(|a, b| {
-            (Reverse(a.rule.priority), &a.rule.rule_id)
-                .cmp(&(Reverse(b.rule.priority), &b.rule.rule_id))
+        self.rules.sort_by(|left, right| {
+            (Reverse(left.rule.priority), &left.rule.rule_id)
+                .cmp(&(Reverse(right.rule.priority), &right.rule.rule_id))
         });
         Ok(())
     }
 
     /// Return ordered rule IDs in exact deterministic evaluation order.
     pub fn ordered_rule_ids(&self) -> Vec<&str> {
-        self.rules.iter().map(|r| r.rule.rule_id.as_str()).collect()
+        self.rules
+            .iter()
+            .map(|compiled| compiled.rule.rule_id.as_str())
+            .collect()
     }
 
     /// Evaluate arbitrary text against all rules with bounded scan length and match count.
@@ -207,10 +213,7 @@ impl TtsrRuleEngine {
 
         let matches_filter = |compiled: &CompiledTtsrRule| -> bool {
             if let Some(filter) = &compiled.rule.tool_filter {
-                match tool_id {
-                    Some(tid) if filter.iter().any(|f| f == tid) => true,
-                    _ => false,
-                }
+                matches!(tool_id, Some(tid) if filter.iter().any(|allowed| allowed == tid))
             } else {
                 true
             }
@@ -251,6 +254,10 @@ impl TtsrRuleEngine {
             non_deny_matches += 1;
             matched_rule_ids.push(compiled.rule.rule_id.clone());
             match &compiled.rule.action {
+                #[expect(
+                    clippy::unreachable,
+                    reason = "DenyEffect rules are skipped at the top of this loop"
+                )]
                 TtsrAction::DenyEffect { .. } => unreachable!("handled in pass 1"),
                 TtsrAction::ContributePrompt {
                     placement,
@@ -258,6 +265,14 @@ impl TtsrRuleEngine {
                     provenance,
                 } => {
                     let digest = ContentDigest::sha256_of(content.as_bytes());
+                    #[expect(
+                        clippy::string_slice,
+                        reason = "a SHA-256 hex digest is 64 ASCII bytes"
+                    )]
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "the fallback is a non-empty literal well under the identifier length limit"
+                    )]
                     let blob = BlobRef::new(format!(
                         "blob:ttsr:{}:{}",
                         compiled.rule.rule_id,
@@ -337,7 +352,7 @@ impl Middleware for TtsrRuleEngine {
         if let Some(deny) = eval
             .proposals
             .iter()
-            .find(|p| matches!(p, MiddlewareProposal::DenyEffect { .. }))
+            .find(|proposal| matches!(proposal, MiddlewareProposal::DenyEffect { .. }))
         {
             return Ok(deny.clone());
         }
@@ -389,9 +404,15 @@ fn enqueue_bounded_contribution(
     contrib: PromptContribution,
 ) {
     // Enforce per-scope cap, evicting oldest entries for this scope first.
-    let mut scope_count = queue.iter().filter(|c| c.scope == contrib.scope).count();
+    let mut scope_count = queue
+        .iter()
+        .filter(|queued| queued.scope == contrib.scope)
+        .count();
     while scope_count >= DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE {
-        if let Some(pos) = queue.iter().position(|c| c.scope == contrib.scope) {
+        if let Some(pos) = queue
+            .iter()
+            .position(|queued| queued.scope == contrib.scope)
+        {
             queue.remove(pos);
             scope_count -= 1;
         } else {
@@ -405,6 +426,10 @@ fn enqueue_bounded_contribution(
     queue.push_back(contrib);
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "end is walked back to a char boundary at or below max_bytes < text.len()"
+)]
 fn slice_utf8_bounded(text: &str, max_bytes: usize) -> (&str, bool) {
     if text.len() <= max_bytes {
         return (text, false);

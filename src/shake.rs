@@ -44,6 +44,10 @@ pub const fn should_trigger_compaction(total_tokens: u64, context_limit: u64) ->
 }
 
 /// Floor of the exact 80% target token ceiling (`floor(4 * context_limit / 5)`), computed in `u128`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "floor(4 * context_limit / 5) is at most context_limit, so it fits in u64"
+)]
 pub const fn hysteresis_target_budget(context_limit: u64) -> u64 {
     (((context_limit as u128) * 4u128) / 5u128) as u64
 }
@@ -54,7 +58,7 @@ pub const fn hysteresis_target_budget(context_limit: u64) -> u64 {
 pub enum ShakeStage {
     /// Stage 1: Drop dead-weight & superseded entries (never splitting atomic groups).
     SupersedeAndDeadWeight,
-    /// Stage 2: Structural head/tail trim of oversized tool results & blocks (never mutating tool_call args).
+    /// Stage 2: Structural head/tail trim of oversized tool results & blocks (never mutating `tool_call` args).
     StructuralTrim,
     /// Stage 3: Collapse entire atomic `(tool_call, tool_result)` exchanges into immutable stub pairs.
     AtomicExchangeCollapse,
@@ -236,11 +240,11 @@ impl ShakeCompaction {
 
         let target_budget = hysteresis_target_budget(req.context_limit);
         let msg_by_id: BTreeMap<u64, &CanonicalMessage> =
-            messages.iter().map(|m| (m.entry_id, m)).collect();
+            messages.iter().map(|msg| (msg.entry_id, msg)).collect();
         let index_by_id: BTreeMap<u64, usize> = messages
             .iter()
             .enumerate()
-            .map(|(idx, m)| (m.entry_id, idx))
+            .map(|(idx, msg)| (msg.entry_id, idx))
             .collect();
 
         // 1. Resolve per-entry planned & actual token costs deterministically (zero floats).
@@ -296,6 +300,10 @@ impl ShakeCompaction {
         let mut dead_candidates: BTreeSet<u64> = req.dead_weight_entry_ids.clone();
         dead_candidates.extend(detect_superseded_dead_weight(messages));
 
+        #[expect(
+            clippy::indexing_slicing,
+            reason = "entry_to_group only holds indices enumerated from atomic_groups"
+        )]
         let is_stage1_droppable = |eid: u64| -> bool {
             if protected_entries.contains(&eid) || !dead_candidates.contains(&eid) {
                 return false;
@@ -352,8 +360,7 @@ impl ShakeCompaction {
                 continue;
             }
             let stub_note = format!(
-                "[atomic exchange entries {:?} collapsed into stub pair by shake stage 3]",
-                group
+                "[atomic exchange entries {group:?} collapsed into stub pair by shake stage 3]"
             );
             let mut per_entry_costs = BTreeMap::new();
             for &eid in group {
@@ -403,8 +410,9 @@ impl ShakeCompaction {
                 .map(|(turn_idx, msg)| {
                     let eid = msg.entry_id;
                     let protected = protected_entries.contains(&eid);
-                    let exchange_group_id =
-                        entry_to_group.get(&eid).map_or(0u64, |&g| (g as u64) + 1);
+                    let exchange_group_id = entry_to_group
+                        .get(&eid)
+                        .map_or(0u64, |&group_index| (group_index as u64) + 1);
                     let base = costs_map.get(&eid).copied().unwrap_or(0);
                     if protected {
                         ShakeSpanItem {
@@ -418,15 +426,17 @@ impl ShakeCompaction {
                         }
                     } else {
                         let s1 = if is_stage1_droppable(eid) { 0 } else { base };
-                        let s2 = stage2_candidates.get(&eid).map_or(s1, |&(_, c)| c.min(s1));
+                        let s2 = stage2_candidates
+                            .get(&eid)
+                            .map_or(s1, |&(_, cost)| cost.min(s1));
                         let s3_stub = entry_to_group
                             .get(&eid)
-                            .and_then(|g| stage3_group_stubs.get(g))
+                            .and_then(|group_index| stage3_group_stubs.get(group_index))
                             .and_then(|(_, map)| map.get(&eid).copied())
-                            .map_or(s2, |c| c.min(s2));
+                            .map_or(s2, |cost| cost.min(s2));
                         let s3_and_s4 = stage4_candidates
                             .get(&eid)
-                            .map_or(s3_stub, |&(_, c)| c.min(s3_stub));
+                            .map_or(s3_stub, |&(_, cost)| cost.min(s3_stub));
                         ShakeSpanItem {
                             turn_idx,
                             exchange_group_id,
@@ -452,19 +462,19 @@ impl ShakeCompaction {
         }
 
         let initial_planned_u64 =
-            kernel_stage_cost(&planned_span_items, KernelShakeStage::Stage0None).map_err(|e| {
-                match e {
+            kernel_stage_cost(&planned_span_items, KernelShakeStage::Stage0None).map_err(
+                |error| match error {
                     CompactionKernelError::TokenOverflow => MiddlewareError::InvalidConstraint(
                         "total transcript token cost overflows u64".to_owned(),
                     ),
                     other => MiddlewareError::InvalidConstraint(format!(
                         "compaction kernel initial stage_cost failed: {other:?}"
                     )),
-                }
-            })?;
+                },
+            )?;
         let initial_actual_u64 =
             kernel_stage_cost(&actual_span_items, KernelShakeStage::Stage0None).map_err(
-                |e| match e {
+                |error| match error {
                     CompactionKernelError::TokenOverflow => MiddlewareError::InvalidConstraint(
                         "actual transcript token cost overflows u64".to_owned(),
                     ),
@@ -478,25 +488,25 @@ impl ShakeCompaction {
             &planned_span_items,
             KernelShakeStage::Stage4AggressiveTailOnly,
         )
-        .map_err(|e| {
+        .map_err(|error| {
             MiddlewareError::InvalidConstraint(format!(
-                "compaction kernel protected cost failed: {e:?}"
+                "compaction kernel protected cost failed: {error:?}"
             ))
         })?;
         let protected_actual_u64 = kernel_stage_cost(
             &actual_span_items,
             KernelShakeStage::Stage4AggressiveTailOnly,
         )
-        .map_err(|e| {
+        .map_err(|error| {
             MiddlewareError::InvalidConstraint(format!(
-                "compaction kernel protected actual cost failed: {e:?}"
+                "compaction kernel protected actual cost failed: {error:?}"
             ))
         })?;
 
         // Run Verus-verified minimal stage selection on BOTH planned and actual profiles!
         let (planned_min_stage, _) =
             kernel_select_minimal_shake_stage(&planned_span_items, req.context_limit).map_err(
-                |e| match e {
+                |error| match error {
                     CompactionKernelError::BudgetInfeasible => MiddlewareError::BudgetInfeasible {
                         minimum_cost: protected_planned_u64,
                         context_limit: req.context_limit,
@@ -509,7 +519,7 @@ impl ShakeCompaction {
             )?;
         let (actual_min_stage, _) =
             kernel_select_minimal_shake_stage(&actual_span_items, req.context_limit).map_err(
-                |e| match e {
+                |error| match error {
                     CompactionKernelError::BudgetInfeasible => MiddlewareError::BudgetInfeasible {
                         minimum_cost: protected_planned_u64.max(protected_actual_u64),
                         context_limit: req.context_limit,
@@ -538,7 +548,7 @@ impl ShakeCompaction {
             .warm_prefix_boundaries
             .iter()
             .copied()
-            .filter_map(|b| usize::try_from(b).ok())
+            .filter_map(|boundary| usize::try_from(boundary).ok())
             .max()
             .unwrap_or(0);
 
@@ -580,6 +590,10 @@ impl ShakeCompaction {
                     continue;
                 }
                 if let Some(&g_idx) = entry_to_group.get(&eid) {
+                    #[expect(
+                        clippy::indexing_slicing,
+                        reason = "entry_to_group only holds indices enumerated from atomic_groups"
+                    )]
                     let group = &atomic_groups[g_idx];
                     for &member in group {
                         if matches!(
@@ -631,7 +645,7 @@ impl ShakeCompaction {
             // Uses ACTUAL projected excerpt cost from `estimate_message_cost`.
             // ================================================================
             let mut stage2_touched = false;
-            let candidates = ordered_entry_ids(messages.iter().map(|m| m.entry_id).collect());
+            let candidates = ordered_entry_ids(messages.iter().map(|msg| msg.entry_id).collect());
             for eid in candidates {
                 if both_within_budget(planned_retained, actual_retained) {
                     break;
@@ -685,6 +699,10 @@ impl ShakeCompaction {
             let mut stage3_touched = false;
             let mut group_order: Vec<usize> = (0..atomic_groups.len()).collect();
             group_order.sort_by_key(|&g_idx| {
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "group_order is built from 0..atomic_groups.len()"
+                )]
                 let first_pos = atomic_groups[g_idx]
                     .iter()
                     .filter_map(|eid| index_by_id.get(eid).copied())
@@ -701,6 +719,10 @@ impl ShakeCompaction {
                 let Some((stub_note, stub_costs)) = stage3_group_stubs.get(&g_idx) else {
                     continue;
                 };
+                #[expect(
+                    clippy::indexing_slicing,
+                    reason = "group_order is built from 0..atomic_groups.len()"
+                )]
                 let group = &atomic_groups[g_idx];
                 if group.is_empty()
                     || group.iter().all(|id| {
@@ -723,8 +745,8 @@ impl ShakeCompaction {
                     .fold(0u64, u64::saturating_add);
                 let mut group_new: u64 = 0;
                 for &eid in group {
-                    let c = stub_costs.get(&eid).copied().unwrap_or(0);
-                    group_new = group_new.saturating_add(c);
+                    let stub_cost = stub_costs.get(&eid).copied().unwrap_or(0);
+                    group_new = group_new.saturating_add(stub_cost);
                 }
 
                 let planned_needs_help =
@@ -772,7 +794,7 @@ impl ShakeCompaction {
             // STAGE 4: Deep Prose Trim (ACTUAL projected excerpt cost)
             // ================================================================
             let mut stage4_touched = false;
-            let candidates = ordered_entry_ids(messages.iter().map(|m| m.entry_id).collect());
+            let candidates = ordered_entry_ids(messages.iter().map(|msg| msg.entry_id).collect());
             for eid in candidates {
                 if both_within_budget(planned_retained, actual_retained) {
                     break;
@@ -916,9 +938,7 @@ fn estimate_block_bytes(block: &ContentBlock) -> u64 {
         ContentBlock::ToolResult(res) => {
             let mut bytes = res.tool_name.len() as u64;
             bytes = bytes.saturating_add(
-                serde_json::to_string(&res.outcome)
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(16),
+                serde_json::to_string(&res.outcome).map_or(16, |json| json.len() as u64),
             );
             bytes
         }
@@ -999,7 +1019,7 @@ fn collect_atomic_groups(
     messages: &[CanonicalMessage],
     constraints: &ProjectionConstraints,
 ) -> Vec<Vec<u64>> {
-    let valid_ids: BTreeSet<u64> = messages.iter().map(|m| m.entry_id).collect();
+    let valid_ids: BTreeSet<u64> = messages.iter().map(|msg| msg.entry_id).collect();
     let mut raw_groups: Vec<BTreeSet<u64>> = Vec::new();
 
     for group in &constraints.atomic_exchange_groups {
@@ -1044,8 +1064,8 @@ fn collect_atomic_groups(
     for group in raw_groups {
         let mut combined = group;
         let mut i = 0;
-        while i < merged.len() {
-            if merged[i].iter().any(|id| combined.contains(id)) {
+        while let Some(existing) = merged.get(i) {
+            if existing.iter().any(|id| combined.contains(id)) {
                 let other = merged.remove(i);
                 combined.extend(other);
             } else {
@@ -1076,7 +1096,10 @@ fn detect_superseded_dead_weight(messages: &[CanonicalMessage]) -> BTreeSet<u64>
             if let ContentBlock::ToolResult(res) = block {
                 if res.tool_name == "read_file" {
                     if let ToolOutcome::Completed { output } = &res.outcome {
-                        if let Some(path) = output.details_json.get("path").and_then(|v| v.as_str())
+                        if let Some(path) = output
+                            .details_json
+                            .get("path")
+                            .and_then(|value| value.as_str())
                         {
                             if let Some(prev_eid) =
                                 last_read_by_path.insert(path.to_owned(), msg.entry_id)
@@ -1116,23 +1139,23 @@ fn has_structurally_trimmable_content(
 }
 
 fn has_deep_trimmable_prose(msg: &CanonicalMessage) -> bool {
-    msg.content.iter().any(|b| match b {
+    msg.content.iter().any(|block| match block {
         ContentBlock::Text { text } => !text.is_empty(),
         ContentBlock::Reasoning { signature, .. } => signature.is_none(),
         _ => false,
     })
 }
 
-fn truncate_chars_head(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
+fn truncate_chars_head(text: &str, max_chars: usize) -> String {
+    text.chars().take(max_chars).collect()
 }
 
-fn truncate_chars_tail(s: &str, max_chars: usize) -> String {
-    let total = s.chars().count();
+fn truncate_chars_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
     if total <= max_chars {
-        return s.to_owned();
+        return text.to_owned();
     }
-    s.chars().skip(total - max_chars).collect()
+    text.chars().skip(total - max_chars).collect()
 }
 
 fn build_structural_head_tail(
@@ -1218,16 +1241,15 @@ fn project_structurally_trimmed_blocks(
             ContentBlock::ToolResult(res) => {
                 let mut updated = res.clone();
                 if let ToolOutcome::Completed { output } = &mut updated.outcome {
-                    let replacement = if !excerpt_emitted {
+                    let replacement = if excerpt_emitted {
+                        "[see structurally trimmed excerpt above]".to_owned()
+                    } else {
                         excerpt_emitted = true;
                         trimmed_text.to_owned()
-                    } else {
-                        "[see structurally trimmed excerpt above]".to_owned()
                     };
                     output.content_blocks = vec![ContentBlock::Text { text: replacement }];
                     if serde_json::to_string(&output.details_json)
-                        .map(|s| s.len() > 256)
-                        .unwrap_or(false)
+                        .is_ok_and(|json| json.len() > 256)
                     {
                         output.details_json = serde_json::Value::Null;
                     }
@@ -1242,9 +1264,12 @@ fn project_structurally_trimmed_blocks(
 }
 
 fn project_collapsed_stub_blocks(blocks: &[ContentBlock], stub_note: &str) -> Vec<ContentBlock> {
-    let has_tool_block = blocks
-        .iter()
-        .any(|b| matches!(b, ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_)));
+    let has_tool_block = blocks.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolCall(_) | ContentBlock::ToolResult(_)
+        )
+    });
     let mut out = Vec::with_capacity(blocks.len());
     let mut stub_note_emitted = false;
     let mut redacted_emitted = false;
@@ -1263,11 +1288,11 @@ fn project_collapsed_stub_blocks(blocks: &[ContentBlock], stub_note: &str) -> Ve
                 }));
             }
             ContentBlock::ToolResult(res) => {
-                let text = if !stub_note_emitted {
+                let text = if stub_note_emitted {
+                    "[collapsed]"
+                } else {
                     stub_note_emitted = true;
                     stub_note
-                } else {
-                    "[collapsed]"
                 };
                 out.push(ContentBlock::ToolResult(ToolResultBlock {
                     logical_call_id: res.logical_call_id,

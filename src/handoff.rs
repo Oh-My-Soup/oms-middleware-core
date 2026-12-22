@@ -108,11 +108,11 @@ impl HandoffCompaction {
         // Enforce `constraints.protected_spans`: never include any protected entry inside the
         // compacted prefix `messages[..cut_idx]`. Clamp `cut_idx` strictly before the earliest
         // protected entry, or fail with `InvalidConstraint` if index 0 itself is protected.
-        if let Some(earliest_protected_idx) = messages.iter().position(|m| {
+        if let Some(earliest_protected_idx) = messages.iter().position(|msg| {
             constraints
                 .protected_spans
                 .iter()
-                .any(|span| m.entry_id >= span.start_entry && m.entry_id <= span.end_entry)
+                .any(|span| msg.entry_id >= span.start_entry && msg.entry_id <= span.end_entry)
         }) {
             if earliest_protected_idx == 0 {
                 return Err(MiddlewareError::InvalidConstraint(
@@ -129,8 +129,8 @@ impl HandoffCompaction {
             .warm_prefix_boundaries
             .iter()
             .copied()
-            .filter_map(|b| usize::try_from(b).ok())
-            .filter(|&b| b > 0 && b <= cut_idx)
+            .filter_map(|boundary| usize::try_from(boundary).ok())
+            .filter(|&boundary| boundary > 0 && boundary <= cut_idx)
             .max()
         {
             cut_idx = aligned;
@@ -152,23 +152,28 @@ impl HandoffCompaction {
             ));
         }
 
-        let prefix_msgs = &messages[..cut_idx];
-        let tail_msgs = &messages[cut_idx..];
+        let (prefix_msgs, tail_msgs) = messages
+            .split_at_checked(cut_idx)
+            .ok_or(MiddlewareError::EmptyHistory)?;
 
-        let prefix_entry_ids: Vec<u64> = prefix_msgs.iter().map(|m| m.entry_id).collect();
-        let kept_tail_entry_ids: Vec<u64> = tail_msgs.iter().map(|m| m.entry_id).collect();
-        let compacted_span = SpanRange {
-            start_entry: prefix_msgs.first().expect("non-empty prefix").entry_id,
-            end_entry: prefix_msgs.last().expect("non-empty prefix").entry_id,
+        let prefix_entry_ids: Vec<u64> = prefix_msgs.iter().map(|msg| msg.entry_id).collect();
+        let kept_tail_entry_ids: Vec<u64> = tail_msgs.iter().map(|msg| msg.entry_id).collect();
+        let (Some(first_prefix), Some(last_prefix)) = (prefix_msgs.first(), prefix_msgs.last())
+        else {
+            return Err(MiddlewareError::EmptyHistory);
         };
-        let first_kept_entry_id = tail_msgs.first().map(|m| m.entry_id);
+        let compacted_span = SpanRange {
+            start_entry: first_prefix.entry_id,
+            end_entry: last_prefix.entry_id,
+        };
+        let first_kept_entry_id = tail_msgs.first().map(|msg| msg.entry_id);
 
         // Compute deterministic SHA-256 fingerprint over the immutable active prefix.
         let serialized_prefix = serde_json::to_vec(prefix_msgs).unwrap_or_default();
         let prefix_digest = ContentDigest::sha256_of(&serialized_prefix);
         let cache_prefix_fingerprint =
             PromptPrefixFingerprint::new(format!("prefix:{}", prefix_digest.as_hex()))
-                .expect("sha256 prefix fingerprint is valid");
+                .map_err(|error| MiddlewareError::InvalidConstraint(error.to_string()))?;
 
         Ok(HandoffSideRequest {
             source_revision,
@@ -199,11 +204,15 @@ impl HandoffCompaction {
             ));
         }
         let summary_digest = ContentDigest::sha256_of(summary_text.as_bytes());
+        #[expect(
+            clippy::string_slice,
+            reason = "a SHA-256 hex digest is 64 ASCII bytes"
+        )]
         let content_ref = BlobRef::new(format!(
             "blob:compaction-epoch:{epoch_id}:{}",
             &summary_digest.as_hex()[..16]
         ))
-        .map_err(|e| MiddlewareError::InvalidConstraint(e.to_string()))?;
+        .map_err(|error| MiddlewareError::InvalidConstraint(error.to_string()))?;
 
         let prompt_contribution = PromptContribution {
             module_identity: config.module_identity.clone(),
@@ -238,7 +247,7 @@ fn build_handoff_span_items(
     messages: &[CanonicalMessage],
     constraints: &ProjectionConstraints,
 ) -> Vec<ShakeSpanItem> {
-    let valid_ids: BTreeSet<u64> = messages.iter().map(|m| m.entry_id).collect();
+    let valid_ids: BTreeSet<u64> = messages.iter().map(|msg| msg.entry_id).collect();
     let mut merged: Vec<BTreeSet<u64>> = Vec::new();
     for group in &constraints.atomic_exchange_groups {
         let mut combined: BTreeSet<u64> = group
@@ -250,8 +259,8 @@ fn build_handoff_span_items(
             continue;
         }
         let mut i = 0;
-        while i < merged.len() {
-            if merged[i].iter().any(|id| combined.contains(id)) {
+        while let Some(existing) = merged.get(i) {
+            if existing.iter().any(|id| combined.contains(id)) {
                 let other = merged.remove(i);
                 combined.extend(other);
             } else {

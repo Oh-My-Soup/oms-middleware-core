@@ -209,7 +209,7 @@ fn shake_enforces_exact_widened_integer_80_percent_hysteresis() {
     assert!(!fits_hysteresis_budget(801, 1000));
     // Large u64 values near u64::MAX must NOT overflow (widened u128 arithmetic!)
     let huge_limit = u64::MAX / 2;
-    let eighty_pct = (u128::from(huge_limit) * 4 / 5) as u64;
+    let eighty_pct = u64::try_from(u128::from(huge_limit) * 4 / 5).unwrap();
     assert!(fits_hysteresis_budget(eighty_pct, huge_limit));
     assert!(!fits_hysteresis_budget(eighty_pct + 1, huge_limit));
 
@@ -229,7 +229,7 @@ fn shake_enforces_exact_widened_integer_80_percent_hysteresis() {
     // Total is exactly 800 = 80% of 1000 -> stops immediately with 0 stages executed!
     let overlay = shaker.plan(&messages, &req).expect("80% exact fits");
     assert_eq!(overlay.retained_cost, 800);
-    assert!(overlay.stages_executed.is_empty());
+    assert_eq!(overlay.stages_executed, [] as [ShakeStage; 0]);
 }
 
 #[test]
@@ -349,8 +349,8 @@ fn shake_never_splits_atomic_exchange_and_never_mutates_original_tool_args_in_pl
 
     // 5. Projected view preserves 1:1 pairing for [4, 5] with clean stub pair!
     let projected = overlay.apply(&messages);
-    let p4 = projected.iter().find(|m| m.entry_id == 4).unwrap();
-    let p5 = projected.iter().find(|m| m.entry_id == 5).unwrap();
+    let p4 = projected.iter().find(|msg| msg.entry_id == 4).unwrap();
+    let p5 = projected.iter().find(|msg| msg.entry_id == 5).unwrap();
     assert!(matches!(
         &p4.content[0],
         ContentBlock::ToolCall(spec) if spec.logical_call_id == LogicalCallId::new(11)
@@ -548,29 +548,29 @@ fn snapcompact_foveates_long_archives_and_enforces_80_frame_and_byte_caps() {
     let head_count = med_plan
         .frames
         .iter()
-        .filter(|f| f.tier == FrameQualityTier::HighQualityHead)
+        .filter(|frame| frame.tier == FrameQualityTier::HighQualityHead)
         .count();
     let mid_count = med_plan
         .frames
         .iter()
-        .filter(|f| f.tier == FrameQualityTier::DenseMiddle)
+        .filter(|frame| frame.tier == FrameQualityTier::DenseMiddle)
         .count();
     let tail_count = med_plan
         .frames
         .iter()
-        .filter(|f| f.tier == FrameQualityTier::HighQualityTail)
+        .filter(|frame| frame.tier == FrameQualityTier::HighQualityTail)
         .count();
     assert_eq!(head_count, HQ_HEAD_FRAMES);
     assert!(mid_count >= 1);
     assert_eq!(tail_count, HQ_TAIL_FRAMES);
     // Verify middle frames use denser shape while head/tail use primary shape!
-    for f in &med_plan.frames {
-        match f.tier {
+    for frame in &med_plan.frames {
+        match frame.tier {
             FrameQualityTier::HighQualityHead | FrameQualityTier::HighQualityTail => {
-                assert_eq!(f.shape, SnapShape::Anthropic11x16Bw);
+                assert_eq!(frame.shape, SnapShape::Anthropic11x16Bw);
             }
             FrameQualityTier::DenseMiddle => {
-                assert_eq!(f.shape, SnapShape::Dense8x16Bw);
+                assert_eq!(frame.shape, SnapShape::Dense8x16Bw);
             }
         }
     }
@@ -711,7 +711,7 @@ async fn ttsr_rule_engine_evaluates_deterministically_with_bounded_limits() {
     let huge = format!("{}DROP DATABASE", "x".repeat(512));
     let bounded_eval = engine.evaluate_text(&huge, Some("shell"), &scope);
     assert!(bounded_eval.input_truncated);
-    assert!(bounded_eval.matched_rule_ids.is_empty());
+    assert_eq!(bounded_eval.matched_rule_ids, [] as [String; 0]);
 }
 
 // ============================================================================
@@ -1362,11 +1362,11 @@ fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_bud
     let projected = overlay.apply(&messages);
 
     // 1. Entry 1 (8 Text blocks) MUST collapse to strictly 1 Text block (ZERO duplication!).
-    let p1 = projected.iter().find(|m| m.entry_id == 1).unwrap();
+    let p1 = projected.iter().find(|msg| msg.entry_id == 1).unwrap();
     let p1_text_blocks = p1
         .content
         .iter()
-        .filter(|b| matches!(b, ContentBlock::Text { .. }))
+        .filter(|block| matches!(block, ContentBlock::Text { .. }))
         .count();
     assert_eq!(
         p1_text_blocks, 1,
@@ -1375,7 +1375,7 @@ fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_bud
     );
 
     // 2. Entry 2 (Text + 2 ToolResults) MUST keep both LogicalCallIds and emit the excerpt ONCE!
-    let p2 = projected.iter().find(|m| m.entry_id == 2).unwrap();
+    let p2 = projected.iter().find(|msg| msg.entry_id == 2).unwrap();
     let p2_serialized = serde_json::to_string(&p2.content).unwrap();
     let excerpt_occurrences = p2_serialized
         .matches("structurally trimmed by shake stage 2")
@@ -1387,8 +1387,8 @@ fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_bud
     let call_ids: Vec<LogicalCallId> = p2
         .content
         .iter()
-        .filter_map(|b| match b {
-            ContentBlock::ToolResult(r) => Some(r.logical_call_id),
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult(result) => Some(result.logical_call_id),
             _ => None,
         })
         .collect();

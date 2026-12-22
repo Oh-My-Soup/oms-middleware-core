@@ -108,11 +108,19 @@ impl ModeGateMiddleware {
     }
 
     /// Return the currently active [`AgentMode`].
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
     pub fn mode(&self) -> AgentMode {
         self.state.read().expect("mode gate lock not poisoned").mode
     }
 
     /// Transition explicitly to `new_mode`.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
     pub fn set_mode(&self, new_mode: AgentMode) {
         let mut guard = self.state.write().expect("mode gate lock not poisoned");
         guard.mode = new_mode;
@@ -122,6 +130,10 @@ impl ModeGateMiddleware {
     }
 
     /// Configure the suggested next mode once `Prewalk` sees a checklist (defaults to `Normal`).
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
     pub fn set_prewalk_target_mode(&self, target: AgentMode) {
         let mut guard = self.state.write().expect("mode gate lock not poisoned");
         guard.prewalk_target_mode = target;
@@ -133,6 +145,10 @@ impl ModeGateMiddleware {
     }
 
     /// Register a `tool_id -> SchedulingClass` mapping for mode-gate evaluation.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
     pub fn register_tool_class(&self, tool_id: impl Into<String>, class: SchedulingClass) {
         let mut guard = self.state.write().expect("mode gate lock not poisoned");
         guard.tool_classes.insert(tool_id.into(), class);
@@ -141,6 +157,10 @@ impl ModeGateMiddleware {
     /// Record that a structured plan checklist with `item_count` items now exists.
     ///
     /// Returns the updated [`PrewalkTransitionSignal`].
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
     pub fn record_plan_checklist(&self, item_count: usize) -> PrewalkTransitionSignal {
         let mut guard = self.state.write().expect("mode gate lock not poisoned");
         guard.prewalk_checklist_items = item_count;
@@ -154,6 +174,10 @@ impl ModeGateMiddleware {
     }
 
     /// Inspect current [`PrewalkTransitionSignal`] state.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
     pub fn prewalk_signal(&self) -> PrewalkTransitionSignal {
         let guard = self.state.read().expect("mode gate lock not poisoned");
         let checklist_present = guard.prewalk_checklist_items > 0;
@@ -167,6 +191,10 @@ impl ModeGateMiddleware {
 
     /// If currently in [`AgentMode::Prewalk`] and a plan checklist exists, transition to the
     /// configured target mode and return `Some(new_mode)`. Otherwise returns `None`.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
     pub fn apply_prewalk_transition(&self) -> Option<AgentMode> {
         let mut guard = self.state.write().expect("mode gate lock not poisoned");
         if guard.mode == AgentMode::Prewalk && guard.prewalk_checklist_items > 0 {
@@ -185,9 +213,9 @@ impl ModeGateMiddleware {
         let base_class = if let Some(&class) = state.tool_classes.get(&invocation.tool_id) {
             class
         } else if !invocation.granted_capabilities.is_empty()
-            && invocation.granted_capabilities.iter().all(|c| {
+            && invocation.granted_capabilities.iter().all(|capability| {
                 matches!(
-                    c,
+                    capability,
                     CapabilitySpec::FsRead { .. }
                         | CapabilitySpec::SessionRead { .. }
                         | CapabilitySpec::ArtifactRead { .. }
@@ -205,14 +233,14 @@ impl ModeGateMiddleware {
         if invocation
             .granted_capabilities
             .iter()
-            .any(|c| matches!(c, CapabilitySpec::ProcessSpawn { .. }))
+            .any(|capability| matches!(capability, CapabilitySpec::ProcessSpawn { .. }))
         {
             return SchedulingClass::Exec;
         }
         if invocation
             .granted_capabilities
             .iter()
-            .any(|c| matches!(c, CapabilitySpec::FsWrite { .. }))
+            .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. }))
             && base_class == SchedulingClass::Read
         {
             return SchedulingClass::Write;
@@ -345,6 +373,10 @@ impl Middleware for ModeGateMiddleware {
         };
 
         let digest = ContentDigest::sha256_of(text.as_bytes());
+        #[expect(
+            clippy::string_slice,
+            reason = "a SHA-256 hex digest is 64 ASCII bytes"
+        )]
         let blob = BlobRef::new(format!("blob:mode:{id_suffix}:{}", &digest.as_hex()[..16]))?;
 
         Ok(vec![PromptContribution {
