@@ -866,11 +866,11 @@ async fn mode_gate_plan_blocks_write_and_exec_while_permitting_read() {
 }
 
 // ============================================================================
-// Security Remediation Regression Tests (H19, M9, M10, M11, L4)
+// Limits, protected spans and capabilities that must hold for hostile input
 // ============================================================================
 
 #[tokio::test]
-async fn h19_ttsr_64kib_padding_fails_closed_and_16_rule_saturation_cannot_hide_deny() {
+async fn ttsr_64kib_padding_fails_closed_and_16_rule_saturation_cannot_hide_deny() {
     // 1. 64 KiB padding past `DEFAULT_MAX_INPUT_BYTES` MUST fail closed when a DenyEffect rule exists!
     let mut pad_engine = TtsrRuleEngine::new(test_module_identity(), TtsrLimits::default());
     pad_engine
@@ -956,7 +956,7 @@ async fn h19_ttsr_64kib_padding_fails_closed_and_16_rule_saturation_cannot_hide_
 }
 
 #[test]
-fn m9_handoff_compaction_enforces_protected_spans_and_checked_boundaries() {
+fn handoff_compaction_enforces_protected_spans_and_checked_boundaries() {
     let handoff = HandoffCompaction::new();
     let messages = vec![
         text_msg(1, MessageRole::User, "msg 1"),
@@ -1008,7 +1008,7 @@ fn m9_handoff_compaction_enforces_protected_spans_and_checked_boundaries() {
 }
 
 #[test]
-fn m10_shake_stage3_accounts_for_signed_reasoning_cost_and_stage1_checks_dead_candidates() {
+fn shake_stage3_accounts_for_signed_reasoning_cost_and_stage1_checks_dead_candidates() {
     // 1. Stage 3 preserves signed `ContentBlock::Reasoning` verbatim and MUST include its cost!
     let signed_text = "R".repeat(2_000); // 2000 bytes -> 500 tokens
     let signature = "S".repeat(200); // 200 bytes -> 50 tokens => 550 preserved signed tokens
@@ -1131,7 +1131,7 @@ fn m10_shake_stage3_accounts_for_signed_reasoning_cost_and_stage1_checks_dead_ca
 }
 
 #[tokio::test]
-async fn m11_ttsr_queued_contributions_are_bounded_per_scope_and_globally() {
+async fn ttsr_queued_contributions_are_bounded_per_scope_and_globally() {
     let mut engine = TtsrRuleEngine::new(test_module_identity(), TtsrLimits::default());
     engine
         .add_rule(TtsrRule {
@@ -1172,7 +1172,7 @@ async fn m11_ttsr_queued_contributions_are_bounded_per_scope_and_globally() {
 }
 
 #[tokio::test]
-async fn l4_mode_gate_upgrades_read_tool_name_when_granted_write_or_exec_capabilities() {
+async fn mode_gate_upgrades_read_tool_name_when_granted_write_or_exec_capabilities() {
     let gate = ModeGateMiddleware::new(AgentMode::Plan, test_module_identity());
 
     // Even though `read_file` is registered as `SchedulingClass::Read`, granting `FsWrite`
@@ -1215,11 +1215,11 @@ async fn l4_mode_gate_upgrades_read_tool_name_when_granted_write_or_exec_capabil
 }
 
 // ============================================================================
-// Astra 6.3 Remediation Regression Tests (H28, H30)
+// Shake costs are those of the projected messages
 // ============================================================================
 
 #[test]
-fn h28_h30_shake_large_ascii_prose_accurate_cost_and_stage_escalation() {
+fn shake_large_ascii_prose_accurate_cost_and_stage_escalation() {
     let shaker = ShakeCompaction::default();
     // Protected system prompt (~80 tokens = ~288 bytes + 8)
     let protected_sys = text_msg(1, MessageRole::System, &"S".repeat(288));
@@ -1265,7 +1265,7 @@ fn h28_h30_shake_large_ascii_prose_accurate_cost_and_stage_escalation() {
     let actual_s2 = estimate_transcript_tokens(&proj_s2);
     assert_eq!(
         overlay_s2.retained_cost, actual_s2,
-        "H28: planned retained_cost must equal actual projected token cost (never hard-coded 32)"
+        "planned retained_cost must equal actual projected token cost (never hard-coded 32)"
     );
     assert!(
         actual_s2 > sys_tokens + 32,
@@ -1344,7 +1344,7 @@ fn h28_h30_shake_large_ascii_prose_accurate_cost_and_stage_escalation() {
 }
 
 #[test]
-fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_budget() {
+fn shake_multi_block_message_never_duplicates_excerpts_and_satisfies_budget() {
     let shaker = ShakeCompaction::default();
 
     // Multi-block message with 8 separate ContentBlock::Text blocks (each 120 chars = 960 chars total).
@@ -1428,7 +1428,7 @@ fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_bud
         .count();
     assert_eq!(
         p1_text_blocks, 1,
-        "H28: 8 Text blocks must project to 1 excerpt block, not 8 duplicates; got {:?}",
+        "8 Text blocks must project to 1 excerpt block, not 8 duplicates; got {:?}",
         p1.content
     );
 
@@ -1440,7 +1440,7 @@ fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_bud
         .count();
     assert!(
         excerpt_occurrences <= 1,
-        "H28: combined excerpt must appear at most once in multi-block message; found {excerpt_occurrences} in {p2_serialized}"
+        "combined excerpt must appear at most once in multi-block message; found {excerpt_occurrences} in {p2_serialized}"
     );
     let call_ids: Vec<LogicalCallId> = p2
         .content
