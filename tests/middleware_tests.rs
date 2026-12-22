@@ -1467,6 +1467,51 @@ fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_bud
 // Stream rules see what the tool gets, and archive frames have a limit
 // ============================================================================
 
+fn deny_rule(rule_id: &str, pattern: &str) -> TtsrRule {
+    TtsrRule {
+        rule_id: rule_id.to_owned(),
+        priority: 1,
+        pattern: pattern.to_owned(),
+        tool_filter: None,
+        action: TtsrAction::DenyEffect {
+            reason: "denied by rule".to_owned(),
+            hard_denial: true,
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_deny_rule_matches_text_that_json_escapes() {
+    let mut engine = TtsrRuleEngine::new(test_module_identity(), TtsrLimits::default());
+    engine
+        .add_rule(deny_rule("no-recursive-remove", r"rm\s+-rf"))
+        .unwrap();
+    engine
+        .add_rule(deny_rule("no-eval", r#"eval "\$"#))
+        .unwrap();
+
+    for arguments in [
+        serde_json::json!({ "command": "rm -rf build" }),
+        serde_json::json!({ "command": "rm\t-rf build" }),
+        serde_json::json!({ "steps": [{ "command": "rm\n-rf build" }] }),
+        serde_json::json!({ "command": "eval \"$PAYLOAD\"" }),
+    ] {
+        let invocation = make_tool_invocation("shell", arguments);
+        let proposal = engine.before_tool_authorize(&invocation).await.unwrap();
+        assert!(
+            matches!(proposal, MiddlewareProposal::DenyEffect { .. }),
+            "{}: {proposal:?}",
+            invocation.arguments_json
+        );
+    }
+
+    let harmless = make_tool_invocation("shell", serde_json::json!({ "command": "ls\t-la" }));
+    assert_eq!(
+        engine.before_tool_authorize(&harmless).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+}
+
 #[test]
 fn an_archive_frame_without_a_size_limit_holds_the_whole_middle() {
     let planner = SnapcompactPlanner::new(SnapcompactConfig {

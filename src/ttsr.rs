@@ -206,7 +206,28 @@ impl TtsrRuleEngine {
         tool_id: Option<&str>,
         scope: &ExecutionContextScope,
     ) -> TtsrEvaluation {
-        let (bounded, input_truncated) = slice_utf8_bounded(text, self.limits.max_input_bytes);
+        self.evaluate_texts(&[text], tool_id, scope)
+    }
+
+    /// [`Self::evaluate_text`] for several forms of one input. A rule matches if it matches one.
+    fn evaluate_texts(
+        &self,
+        texts: &[&str],
+        tool_id: Option<&str>,
+        scope: &ExecutionContextScope,
+    ) -> TtsrEvaluation {
+        let mut input_truncated = false;
+        let bounded: Vec<&str> = texts
+            .iter()
+            .map(|text| {
+                let (slice, truncated) = slice_utf8_bounded(text, self.limits.max_input_bytes);
+                input_truncated |= truncated;
+                slice
+            })
+            .collect();
+        let matches_input = |compiled: &CompiledTtsrRule| -> bool {
+            bounded.iter().any(|text| compiled.regex.is_match(text))
+        };
         let mut matched_rule_ids = Vec::new();
         let mut proposals = Vec::new();
         let mut prompt_contributions = Vec::new();
@@ -228,7 +249,7 @@ impl TtsrRuleEngine {
             else {
                 continue;
             };
-            if !matches_filter(compiled) || !compiled.regex.is_match(bounded) {
+            if !matches_filter(compiled) || !matches_input(compiled) {
                 continue;
             }
             matched_rule_ids.push(compiled.rule.rule_id.clone());
@@ -247,7 +268,7 @@ impl TtsrRuleEngine {
             if non_deny_matches >= self.limits.max_matches_per_eval {
                 break;
             }
-            if !matches_filter(compiled) || !compiled.regex.is_match(bounded) {
+            if !matches_filter(compiled) || !matches_input(compiled) {
                 continue;
             }
 
@@ -314,13 +335,18 @@ impl TtsrRuleEngine {
     }
 
     /// Evaluate a [`ToolInvocation`]'s serialized arguments against matching TTSR rules.
+    ///
+    /// JSON writes a tab as `\t` and a quote as `\"`, so `rm\s+-rf` would not see a command with a
+    /// tab. The strings that JSON changes are therefore also matched as the tool gets them.
     pub fn evaluate_invocation(
         &self,
         invocation: &ToolInvocation,
         scope: &ExecutionContextScope,
     ) -> TtsrEvaluation {
         let serialized = invocation.arguments_json.to_string();
-        self.evaluate_text(&serialized, Some(&invocation.tool_id), scope)
+        let mut texts = vec![serialized.as_str()];
+        collect_escaped_strings(&invocation.arguments_json, &mut texts);
+        self.evaluate_texts(&texts, Some(&invocation.tool_id), scope)
     }
 }
 
@@ -424,6 +450,31 @@ fn enqueue_bounded_contribution(
         queue.pop_front();
     }
     queue.push_back(contrib);
+}
+
+/// Add the keys and strings of `value` that JSON does not write as they are.
+fn collect_escaped_strings<'value>(value: &'value serde_json::Value, out: &mut Vec<&'value str>) {
+    let is_escaped = |text: &str| {
+        text.bytes()
+            .any(|byte| byte < b' ' || byte == b'"' || byte == b'\\')
+    };
+    match value {
+        serde_json::Value::String(text) if is_escaped(text) => out.push(text),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_escaped_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                if is_escaped(key) {
+                    out.push(key);
+                }
+                collect_escaped_strings(child, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 #[expect(
