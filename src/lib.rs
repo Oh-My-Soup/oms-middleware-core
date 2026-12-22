@@ -23,26 +23,27 @@ pub mod ttsr;
 
 pub use error::MiddlewareError;
 pub use handoff::{
-    CompactionEpochBoundary, HandoffCompaction, HandoffConfig, HandoffSideRequest,
-    DEFAULT_HANDOFF_PROMPT,
+    CompactionEpochBoundary, DEFAULT_HANDOFF_PROMPT, HandoffCompaction, HandoffConfig,
+    HandoffSideRequest,
 };
 pub use modes::{AgentMode, ModeGateMiddleware, PrewalkTransitionSignal};
 pub use shake::{
+    CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage,
     estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
     estimate_transcript_tokens, fits_hysteresis_budget, hysteresis_target_budget,
-    should_trigger_compaction, CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeConfig,
-    ShakeRequest, ShakeStage,
+    should_trigger_compaction,
 };
 pub use snapcompact::{
-    is_cjk_or_wide_char, FrameQualityTier, PlannedFrame, ProviderFamily, SnapShape,
-    SnapShapeGeometry, SnapcompactConfig, SnapcompactPlan, SnapcompactPlanner,
-    DEFAULT_BYTE_BUDGET, DEFAULT_FRAME_BYTES_ESTIMATE, DENSE_FRAME_BYTES_ESTIMATE, HQ_HEAD_FRAMES,
-    HQ_TAIL_FRAMES, MAX_FRAMES_DEFAULT,
+    DEFAULT_BYTE_BUDGET, DEFAULT_FRAME_BYTES_ESTIMATE, DENSE_FRAME_BYTES_ESTIMATE,
+    FrameQualityTier, HQ_HEAD_FRAMES, HQ_TAIL_FRAMES, MAX_FRAMES_DEFAULT, PlannedFrame,
+    ProviderFamily, SnapShape, SnapShapeGeometry, SnapcompactConfig, SnapcompactPlan,
+    SnapcompactPlanner, is_cjk_or_wide_char,
 };
 pub use ttsr::{
-    TtsrAction, TtsrEvaluation, TtsrLimits, TtsrRule, TtsrRuleEngine, DEFAULT_MAX_INPUT_BYTES,
-    DEFAULT_MAX_MATCHES_PER_EVAL, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE,
-    DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL, DEFAULT_MAX_RULES, DEFAULT_REGEX_SIZE_LIMIT,
+    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_MATCHES_PER_EVAL,
+    DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL,
+    DEFAULT_MAX_RULES, DEFAULT_REGEX_SIZE_LIMIT, TtsrAction, TtsrEvaluation, TtsrLimits, TtsrRule,
+    TtsrRuleEngine,
 };
 
 /// Canonical OMS module identifier advertised in `oms-module.toml`.

@@ -11,6 +11,8 @@
 //! - **`AgentMode::Normal` / `AgentMode::Goal`**: permits authorized invocations while
 //!   contributing mode guidance to `PromptPlanner`.
 
+use std::{collections::BTreeMap, sync::RwLock};
+
 use async_trait::async_trait;
 use oms_contracts::{
     BlobRef, BranchId, CapabilitySpec, ContentDigest, ExecutionContextScope, MiddlewareProposal,
@@ -19,8 +21,6 @@ use oms_contracts::{
 };
 use oms_sdk::{Middleware, SdkError};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-use std::sync::RwLock;
 
 /// Active agent execution mode enforced by [`ModeGateMiddleware`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -80,7 +80,14 @@ impl ModeGateMiddleware {
             tool_classes.insert(read_tool.to_owned(), SchedulingClass::Read);
         }
         // Common write tools.
-        for write_tool in ["write_file", "edit_file", "patch_file", "delete_file", "write", "edit"] {
+        for write_tool in [
+            "write_file",
+            "edit_file",
+            "patch_file",
+            "delete_file",
+            "write",
+            "edit",
+        ] {
             tool_classes.insert(write_tool.to_owned(), SchedulingClass::Write);
         }
         // Common exec tools.
@@ -338,10 +345,7 @@ impl Middleware for ModeGateMiddleware {
         };
 
         let digest = ContentDigest::sha256_of(text.as_bytes());
-        let blob = BlobRef::new(format!(
-            "blob:mode:{id_suffix}:{}",
-            &digest.as_hex()[..16]
-        ))?;
+        let blob = BlobRef::new(format!("blob:mode:{id_suffix}:{}", &digest.as_hex()[..16]))?;
 
         Ok(vec![PromptContribution {
             module_identity: self.module_identity.clone(),

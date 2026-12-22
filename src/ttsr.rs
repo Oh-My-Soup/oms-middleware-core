@@ -2,7 +2,8 @@
 //! rule engine producing immutable [`MiddlewareProposal`]s and [`PromptContribution`]s
 //! (RFC-0001 §4.4 Slot 5, R15).
 
-use crate::error::MiddlewareError;
+use std::{cmp::Reverse, collections::VecDeque, sync::RwLock};
+
 use async_trait::async_trait;
 use oms_contracts::{
     BlobRef, BranchId, ContentDigest, ExecutionContextScope, MiddlewareProposal, ModuleIdentity,
@@ -11,9 +12,8 @@ use oms_contracts::{
 use oms_sdk::{Middleware, SdkError};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
-use std::cmp::Reverse;
-use std::collections::VecDeque;
-use std::sync::RwLock;
+
+use crate::error::MiddlewareError;
 
 /// Default maximum rules permitted in a single [`TtsrRuleEngine`].
 pub const DEFAULT_MAX_RULES: usize = 64;
@@ -178,8 +178,10 @@ impl TtsrRuleEngine {
             })?;
 
         self.rules.push(CompiledTtsrRule { rule, regex });
-        self.rules
-            .sort_by(|a, b| (Reverse(a.rule.priority), &a.rule.rule_id).cmp(&(Reverse(b.rule.priority), &b.rule.rule_id)));
+        self.rules.sort_by(|a, b| {
+            (Reverse(a.rule.priority), &a.rule.rule_id)
+                .cmp(&(Reverse(b.rule.priority), &b.rule.rule_id))
+        });
         Ok(())
     }
 

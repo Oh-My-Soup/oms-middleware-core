@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use oms_contracts::{
     ArtifactDigest, BranchId, CanonicalMessage, CapabilitySpec, ContentBlock, ContractSlot,
     ExecutionContextScope, ExecutionOwner, LogicalCallId, MessageRole, MiddlewareProposal,
@@ -12,17 +14,16 @@ use oms_contracts::{
     TrustClass, TurnId,
 };
 use oms_middleware_core::{
+    AgentMode, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL,
+    EntryOverlayAction, FrameQualityTier, HQ_HEAD_FRAMES, HQ_TAIL_FRAMES, HandoffCompaction,
+    HandoffConfig, MAX_FRAMES_DEFAULT, MODULE_ID, MiddlewareError, ModeGateMiddleware,
+    ProviderFamily, ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage, SnapShape,
+    SnapcompactConfig, SnapcompactPlanner, TtsrAction, TtsrLimits, TtsrRule, TtsrRuleEngine,
     estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
     estimate_transcript_tokens, fits_hysteresis_budget, module_manifest_toml,
-    should_trigger_compaction, AgentMode, EntryOverlayAction, FrameQualityTier, HandoffCompaction,
-    HandoffConfig, MiddlewareError, ModeGateMiddleware, ProviderFamily, ShakeCompaction,
-    ShakeConfig, ShakeRequest, ShakeStage, SnapShape, SnapcompactConfig, SnapcompactPlanner,
-    TtsrAction, TtsrLimits, TtsrRule, TtsrRuleEngine, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE,
-    DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL, HQ_HEAD_FRAMES, HQ_TAIL_FRAMES, MAX_FRAMES_DEFAULT,
-    MODULE_ID,
+    should_trigger_compaction,
 };
 use oms_sdk::Middleware;
-use std::collections::{BTreeMap, BTreeSet};
 
 fn test_module_identity() -> ModuleIdentity {
     ModuleIdentity {
@@ -130,7 +131,10 @@ fn manifest_parses_and_validates() {
         .expect("oms-module.toml must parse and validate");
     assert_eq!(manifest.module_id, ModuleId::new(MODULE_ID).unwrap());
     assert_eq!(manifest.publisher_id, PublisherId::new("oms-dev").unwrap());
-    assert_eq!(manifest.module_package_version, semver::Version::new(0, 1, 0));
+    assert_eq!(
+        manifest.module_package_version,
+        semver::Version::new(0, 1, 0)
+    );
     assert_eq!(manifest.trust_class, TrustClass::TrustedStatic);
     assert_eq!(manifest.transport, ModuleTransport::StaticRust);
     assert_eq!(manifest.interfaces.len(), 1);
@@ -293,14 +297,7 @@ fn shake_never_splits_atomic_exchange_and_never_mutates_original_tool_args_in_pl
             warm_prefix_boundaries: vec![3],
             ..ProjectionConstraints::default()
         },
-        entry_costs: BTreeMap::from([
-            (1, 100),
-            (2, 100),
-            (3, 200),
-            (4, 450),
-            (5, 300),
-            (6, 250),
-        ]),
+        entry_costs: BTreeMap::from([(1, 100), (2, 100), (3, 200), (4, 450), (5, 300), (6, 250)]),
         dead_weight_entry_ids: BTreeSet::new(),
     };
 
@@ -318,10 +315,16 @@ fn shake_never_splits_atomic_exchange_and_never_mutates_original_tool_args_in_pl
         overlay.retained_cost,
         req.context_limit
     ));
-    assert!(overlay.stages_executed.contains(&ShakeStage::StructuralTrim));
-    assert!(overlay
-        .stages_executed
-        .contains(&ShakeStage::AtomicExchangeCollapse));
+    assert!(
+        overlay
+            .stages_executed
+            .contains(&ShakeStage::StructuralTrim)
+    );
+    assert!(
+        overlay
+            .stages_executed
+            .contains(&ShakeStage::AtomicExchangeCollapse)
+    );
 
     // 3. Atomic group [2, 3] was NEVER split even though only entry 2 was in protected_spans!
     assert!(matches!(
@@ -378,7 +381,10 @@ fn shake_stage1_dead_weight_and_stage4_deep_prose_trim() {
         dead_weight_entry_ids: BTreeSet::from([1]),
     };
     let overlay_s1 = shaker.plan(&messages, &req_s1).expect("stage 1 suffices");
-    assert_eq!(overlay_s1.stages_executed, vec![ShakeStage::SupersedeAndDeadWeight]);
+    assert_eq!(
+        overlay_s1.stages_executed,
+        vec![ShakeStage::SupersedeAndDeadWeight]
+    );
     assert_eq!(overlay_s1.retained_cost, 300);
     assert!(fits_hysteresis_budget(overlay_s1.retained_cost, 500));
 
@@ -391,8 +397,14 @@ fn shake_stage1_dead_weight_and_stage4_deep_prose_trim() {
         entry_costs: BTreeMap::from([(1, 100), (2, 100), (3, 100)]),
         dead_weight_entry_ids: BTreeSet::new(),
     };
-    let overlay_s4 = shaker.plan(&messages, &req_s4).expect("stage 4 trims prose");
-    assert!(overlay_s4.stages_executed.contains(&ShakeStage::DeepProseTrim));
+    let overlay_s4 = shaker
+        .plan(&messages, &req_s4)
+        .expect("stage 4 trims prose");
+    assert!(
+        overlay_s4
+            .stages_executed
+            .contains(&ShakeStage::DeepProseTrim)
+    );
     assert!(fits_hysteresis_budget(overlay_s4.retained_cost, 200));
 }
 
@@ -447,7 +459,12 @@ fn handoff_builds_cache_friendly_side_request_and_emits_compaction_epoch() {
             end_entry: 2
         }
     );
-    assert!(side_req.cache_prefix_fingerprint.as_str().starts_with("prefix:"));
+    assert!(
+        side_req
+            .cache_prefix_fingerprint
+            .as_str()
+            .starts_with("prefix:")
+    );
 
     let boundary = handoff
         .emit_epoch_boundary(
@@ -563,7 +580,10 @@ fn snapcompact_foveates_long_archives_and_enforces_80_frame_and_byte_caps() {
     let capped_plan = planner.plan(ProviderFamily::OpenAi, &huge_text);
     assert_eq!(capped_plan.frames.len(), MAX_FRAMES_DEFAULT);
     assert!(capped_plan.dropped_frames > 0);
-    assert_eq!(capped_plan.frames[0].tier, FrameQualityTier::HighQualityHead);
+    assert_eq!(
+        capped_plan.frames[0].tier,
+        FrameQualityTier::HighQualityHead
+    );
     assert_eq!(
         capped_plan.frames.last().unwrap().tier,
         FrameQualityTier::HighQualityTail
@@ -674,8 +694,10 @@ async fn ttsr_rule_engine_evaluates_deterministically_with_bounded_limits() {
     assert_eq!(eval.prompt_contributions.len(), 2);
 
     // Middleware trait returns DenyEffect when high-priority deny rule triggers!
-    let drop_inv =
-        make_tool_invocation("shell", serde_json::json!({ "command": "psql -c 'DROP DATABASE prod'" }));
+    let drop_inv = make_tool_invocation(
+        "shell",
+        serde_json::json!({ "command": "psql -c 'DROP DATABASE prod'" }),
+    );
     let proposal = engine.before_tool_authorize(&drop_inv).await.unwrap();
     assert!(matches!(
         proposal,
@@ -715,7 +737,14 @@ async fn mode_gate_plan_blocks_write_and_exec_while_permitting_read() {
     }
 
     // Write, Exec, and unknown tools MUST be denied in Plan mode!
-    for blocked in ["write_file", "edit_file", "shell", "custom_writer", "custom_exec", "unregistered_tool"] {
+    for blocked in [
+        "write_file",
+        "edit_file",
+        "shell",
+        "custom_writer",
+        "custom_exec",
+        "unregistered_tool",
+    ] {
         let inv = make_tool_invocation(blocked, serde_json::json!({}));
         let res = gate.before_tool_authorize(&inv).await.unwrap();
         assert!(
@@ -914,7 +943,10 @@ fn m9_handoff_compaction_enforces_protected_spans_and_checked_boundaries() {
     let err = handoff
         .build_side_request(&messages, 1, 1, &first_protected, &config)
         .expect_err("protecting index 0 must return InvalidConstraint");
-    assert!(matches!(err, MiddlewareError::InvalidConstraint(_)), "{err:?}");
+    assert!(
+        matches!(err, MiddlewareError::InvalidConstraint(_)),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -982,7 +1014,9 @@ fn m10_shake_stage3_accounts_for_signed_reasoning_cost_and_stage1_checks_dead_ca
         entry_costs: BTreeMap::new(),
         dead_weight_entry_ids: BTreeSet::new(),
     };
-    let overlay = shaker.plan(&messages, &feasible_req).expect("feasible with signed cost");
+    let overlay = shaker
+        .plan(&messages, &feasible_req)
+        .expect("feasible with signed cost");
     assert!(
         overlay.retained_cost >= 550 + 16,
         "retained_cost {} must include preserved signed reasoning tokens (550)",
@@ -993,9 +1027,21 @@ fn m10_shake_stage3_accounts_for_signed_reasoning_cost_and_stage1_checks_dead_ca
     let s1_messages = vec![
         tool_call_msg(1, 1, "read_file", serde_json::json!({ "path": "a.rs" })),
         // Entry 2 is superseded by Entry 4 (same path "a.rs"), so detect_superseded_dead_weight marks entry 2!
-        tool_result_msg(2, 1, "read_file", "old", serde_json::json!({ "path": "a.rs" })),
+        tool_result_msg(
+            2,
+            1,
+            "read_file",
+            "old",
+            serde_json::json!({ "path": "a.rs" }),
+        ),
         tool_call_msg(3, 2, "read_file", serde_json::json!({ "path": "a.rs" })),
-        tool_result_msg(4, 2, "read_file", "new", serde_json::json!({ "path": "a.rs" })),
+        tool_result_msg(
+            4,
+            2,
+            "read_file",
+            "new",
+            serde_json::json!({ "path": "a.rs" }),
+        ),
     ];
     let s1_req = ShakeRequest {
         source_revision: 1,
@@ -1193,7 +1239,9 @@ fn h28_h30_shake_large_ascii_prose_accurate_cost_and_stage_escalation() {
         .plan(&messages, &req_escalate)
         .expect("must escalate to Stage 4 and satisfy 80% budget of 160");
     assert!(
-        overlay_s4.stages_executed.contains(&ShakeStage::DeepProseTrim),
+        overlay_s4
+            .stages_executed
+            .contains(&ShakeStage::DeepProseTrim),
         "must escalate from Stage 2 to Stage 4 when real Stage 2 excerpt exceeds 80% target"
     );
     let proj_s4 = overlay_s4.apply(&messages);
@@ -1329,7 +1377,9 @@ fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_bud
     // 2. Entry 2 (Text + 2 ToolResults) MUST keep both LogicalCallIds and emit the excerpt ONCE!
     let p2 = projected.iter().find(|m| m.entry_id == 2).unwrap();
     let p2_serialized = serde_json::to_string(&p2.content).unwrap();
-    let excerpt_occurrences = p2_serialized.matches("structurally trimmed by shake stage 2").count();
+    let excerpt_occurrences = p2_serialized
+        .matches("structurally trimmed by shake stage 2")
+        .count();
     assert!(
         excerpt_occurrences <= 1,
         "H28: combined excerpt must appear at most once in multi-block message; found {excerpt_occurrences} in {p2_serialized}"
@@ -1342,7 +1392,10 @@ fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_bud
             _ => None,
         })
         .collect();
-    assert_eq!(call_ids, vec![LogicalCallId::new(50), LogicalCallId::new(51)]);
+    assert_eq!(
+        call_ids,
+        vec![LogicalCallId::new(50), LogicalCallId::new(51)]
+    );
 
     // 3. Actual projected transcript cost matches overlay.retained_cost and obeys 80% budget!
     let actual_cost = estimate_transcript_tokens(&projected);

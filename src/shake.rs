@@ -13,21 +13,23 @@
 //!   [`MiddlewareError::StaleSourceRevision`] and infeasible protected budgets with
 //!   [`MiddlewareError::BudgetInfeasible`].
 
-use crate::error::MiddlewareError;
+use std::collections::{BTreeMap, BTreeSet};
+
 use oms_compaction_kernel::{
+    CompactionKernelError, ShakeSpanItem, ShakeStage as KernelShakeStage,
     fits_hysteresis_budget as kernel_fits_hysteresis_budget,
     is_valid_exchange_cut as kernel_is_valid_exchange_cut,
     select_minimal_shake_stage as kernel_select_minimal_shake_stage,
     should_trigger_shake as kernel_should_trigger_shake, stage_cost as kernel_stage_cost,
-    validate_span_items as kernel_validate_span_items, CompactionKernelError, ShakeSpanItem,
-    ShakeStage as KernelShakeStage,
+    validate_span_items as kernel_validate_span_items,
 };
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, LogicalCallId, ProjectionConstraints,
     ToolCallSpec, ToolOutcome, ToolOutput, ToolResultBlock,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::MiddlewareError;
 
 /// Evaluate exact 80% hysteresis budget via the Verus-verified `oms-compaction-kernel`
 /// widened `u128` integer predicate (`5 * retained_cost <= 4 * context_limit`).
@@ -246,7 +248,11 @@ impl ShakeCompaction {
         let mut current_actual_costs: BTreeMap<u64, u64> = BTreeMap::new();
         for msg in messages {
             let actual = estimate_message_cost(msg);
-            let planned = req.entry_costs.get(&msg.entry_id).copied().unwrap_or(actual);
+            let planned = req
+                .entry_costs
+                .get(&msg.entry_id)
+                .copied()
+                .unwrap_or(actual);
             current_planned_costs.insert(msg.entry_id, planned);
             current_actual_costs.insert(msg.entry_id, actual);
         }
@@ -397,9 +403,8 @@ impl ShakeCompaction {
                 .map(|(turn_idx, msg)| {
                     let eid = msg.entry_id;
                     let protected = protected_entries.contains(&eid);
-                    let exchange_group_id = entry_to_group
-                        .get(&eid)
-                        .map_or(0u64, |&g| (g as u64) + 1);
+                    let exchange_group_id =
+                        entry_to_group.get(&eid).map_or(0u64, |&g| (g as u64) + 1);
                     let base = costs_map.get(&eid).copied().unwrap_or(0);
                     if protected {
                         ShakeSpanItem {
@@ -413,9 +418,7 @@ impl ShakeCompaction {
                         }
                     } else {
                         let s1 = if is_stage1_droppable(eid) { 0 } else { base };
-                        let s2 = stage2_candidates
-                            .get(&eid)
-                            .map_or(s1, |&(_, c)| c.min(s1));
+                        let s2 = stage2_candidates.get(&eid).map_or(s1, |&(_, c)| c.min(s1));
                         let s3_stub = entry_to_group
                             .get(&eid)
                             .and_then(|g| stage3_group_stubs.get(g))
@@ -449,16 +452,16 @@ impl ShakeCompaction {
         }
 
         let initial_planned_u64 =
-            kernel_stage_cost(&planned_span_items, KernelShakeStage::Stage0None).map_err(
-                |e| match e {
+            kernel_stage_cost(&planned_span_items, KernelShakeStage::Stage0None).map_err(|e| {
+                match e {
                     CompactionKernelError::TokenOverflow => MiddlewareError::InvalidConstraint(
                         "total transcript token cost overflows u64".to_owned(),
                     ),
                     other => MiddlewareError::InvalidConstraint(format!(
                         "compaction kernel initial stage_cost failed: {other:?}"
                     )),
-                },
-            )?;
+                }
+            })?;
         let initial_actual_u64 =
             kernel_stage_cost(&actual_span_items, KernelShakeStage::Stage0None).map_err(
                 |e| match e {
@@ -471,20 +474,24 @@ impl ShakeCompaction {
                 },
             )?;
 
-        let protected_planned_u64 =
-            kernel_stage_cost(&planned_span_items, KernelShakeStage::Stage4AggressiveTailOnly)
-                .map_err(|e| {
-                    MiddlewareError::InvalidConstraint(format!(
-                        "compaction kernel protected cost failed: {e:?}"
-                    ))
-                })?;
-        let protected_actual_u64 =
-            kernel_stage_cost(&actual_span_items, KernelShakeStage::Stage4AggressiveTailOnly)
-                .map_err(|e| {
-                    MiddlewareError::InvalidConstraint(format!(
-                        "compaction kernel protected actual cost failed: {e:?}"
-                    ))
-                })?;
+        let protected_planned_u64 = kernel_stage_cost(
+            &planned_span_items,
+            KernelShakeStage::Stage4AggressiveTailOnly,
+        )
+        .map_err(|e| {
+            MiddlewareError::InvalidConstraint(format!(
+                "compaction kernel protected cost failed: {e:?}"
+            ))
+        })?;
+        let protected_actual_u64 = kernel_stage_cost(
+            &actual_span_items,
+            KernelShakeStage::Stage4AggressiveTailOnly,
+        )
+        .map_err(|e| {
+            MiddlewareError::InvalidConstraint(format!(
+                "compaction kernel protected actual cost failed: {e:?}"
+            ))
+        })?;
 
         // Run Verus-verified minimal stage selection on BOTH planned and actual profiles!
         let (planned_min_stage, _) =
@@ -606,8 +613,7 @@ impl ShakeCompaction {
                     actions.insert(
                         eid,
                         EntryOverlayAction::DroppedDeadWeight {
-                            reason: "superseded or dead-weight entry dropped in stage 1"
-                                .to_owned(),
+                            reason: "superseded or dead-weight entry dropped in stage 1".to_owned(),
                             saved_cost: old_p,
                         },
                     );
@@ -648,8 +654,12 @@ impl ShakeCompaction {
                 if !helps {
                     continue;
                 }
-                planned_retained = planned_retained.saturating_sub(old_p).saturating_add(new_cost);
-                actual_retained = actual_retained.saturating_sub(old_a).saturating_add(new_cost);
+                planned_retained = planned_retained
+                    .saturating_sub(old_p)
+                    .saturating_add(new_cost);
+                actual_retained = actual_retained
+                    .saturating_sub(old_a)
+                    .saturating_add(new_cost);
                 current_planned_costs.insert(eid, new_cost);
                 current_actual_costs.insert(eid, new_cost);
                 actions.insert(
@@ -693,9 +703,12 @@ impl ShakeCompaction {
                 };
                 let group = &atomic_groups[g_idx];
                 if group.is_empty()
-                    || group
-                        .iter()
-                        .all(|id| matches!(actions.get(id), Some(EntryOverlayAction::DroppedDeadWeight { .. })))
+                    || group.iter().all(|id| {
+                        matches!(
+                            actions.get(id),
+                            Some(EntryOverlayAction::DroppedDeadWeight { .. })
+                        )
+                    })
                 {
                     continue;
                 }
@@ -785,8 +798,12 @@ impl ShakeCompaction {
                 if !helps {
                     continue;
                 }
-                planned_retained = planned_retained.saturating_sub(old_p).saturating_add(new_cost);
-                actual_retained = actual_retained.saturating_sub(old_a).saturating_add(new_cost);
+                planned_retained = planned_retained
+                    .saturating_sub(old_p)
+                    .saturating_add(new_cost);
+                actual_retained = actual_retained
+                    .saturating_sub(old_a)
+                    .saturating_add(new_cost);
                 current_planned_costs.insert(eid, new_cost);
                 current_actual_costs.insert(eid, new_cost);
                 actions.insert(
@@ -806,7 +823,8 @@ impl ShakeCompaction {
 
         // 6. Verify atomic exchange preservation using `oms_compaction_kernel::is_valid_exchange_cut`
         //    over the `[dropped..., retained...]` partition of span items.
-        let mut partitioned_items: Vec<ShakeSpanItem> = Vec::with_capacity(planned_span_items.len());
+        let mut partitioned_items: Vec<ShakeSpanItem> =
+            Vec::with_capacity(planned_span_items.len());
         let mut dropped_count = 0usize;
         for (item, msg) in planned_span_items.iter().zip(messages.iter()) {
             if matches!(

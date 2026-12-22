@@ -1,10 +1,11 @@
 //! Cache-friendly side-request handoff compaction (`HandoffCompaction`) emitting immutable
 //! `CompactionEpoch` summary boundaries (RFC-0001 §4.4 Slot 2 & Slot 5).
 
-use crate::error::MiddlewareError;
+use std::collections::{BTreeMap, BTreeSet};
+
 use oms_compaction_kernel::{
-    find_valid_middle_cut as kernel_find_valid_middle_cut,
-    is_valid_exchange_cut as kernel_is_valid_exchange_cut, ShakeSpanItem,
+    ShakeSpanItem, find_valid_middle_cut as kernel_find_valid_middle_cut,
+    is_valid_exchange_cut as kernel_is_valid_exchange_cut,
 };
 use oms_contracts::{
     BlobRef, CanonicalMessage, ContentDigest, ExecutionContextScope, ModuleIdentity,
@@ -12,7 +13,8 @@ use oms_contracts::{
     TrustClass,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::MiddlewareError;
 
 /// Default prompt appended at the tail of the active cached prefix during a side-request handoff.
 pub const DEFAULT_HANDOFF_PROMPT: &str = "Summarize the preceding session history into a concise, factual compaction handoff covering completed work, active constraints, key file paths, and pending tasks. Do not invoke tools.";
@@ -197,8 +199,11 @@ impl HandoffCompaction {
             ));
         }
         let summary_digest = ContentDigest::sha256_of(summary_text.as_bytes());
-        let content_ref = BlobRef::new(format!("blob:compaction-epoch:{epoch_id}:{}", &summary_digest.as_hex()[..16]))
-            .map_err(|e| MiddlewareError::InvalidConstraint(e.to_string()))?;
+        let content_ref = BlobRef::new(format!(
+            "blob:compaction-epoch:{epoch_id}:{}",
+            &summary_digest.as_hex()[..16]
+        ))
+        .map_err(|e| MiddlewareError::InvalidConstraint(e.to_string()))?;
 
         let prompt_contribution = PromptContribution {
             module_identity: config.module_identity.clone(),
@@ -211,7 +216,9 @@ impl HandoffCompaction {
             estimated_cost: estimated_summary_cost,
             provenance: format!(
                 "handoff_compaction:rev={}:span={}..={}",
-                plan.source_revision, plan.compacted_span.start_entry, plan.compacted_span.end_entry
+                plan.source_revision,
+                plan.compacted_span.start_entry,
+                plan.compacted_span.end_entry
             ),
         };
 
