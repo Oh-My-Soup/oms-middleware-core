@@ -142,11 +142,13 @@ impl HandoffCompaction {
         // so protected entries (`>= earliest_protected_idx`) are never included in the prefix
         // and no atomic exchange group is ever split.
         let span_items = build_handoff_span_items(messages, constraints);
-        cut_idx = kernel_find_valid_middle_cut(&span_items, 1, cut_idx, cut_idx).map_err(|_| {
-            MiddlewareError::InvalidConstraint(
-                "cannot find a handoff cut without splitting an atomic exchange group".to_owned(),
-            )
-        })?;
+        cut_idx = kernel_find_valid_middle_cut(&span_items, 1, cut_idx, cut_idx).map_err(
+            |error| {
+                MiddlewareError::InvalidConstraint(format!(
+                    "cannot find a handoff cut without splitting an atomic exchange group: {error:?}"
+                ))
+            },
+        )?;
         if cut_idx == 0 || !kernel_is_valid_exchange_cut(&span_items, cut_idx) {
             return Err(MiddlewareError::InvalidConstraint(
                 "cannot find a handoff cut without splitting an atomic exchange group".to_owned(),
@@ -170,7 +172,9 @@ impl HandoffCompaction {
         let first_kept_entry_id = tail_msgs.first().map(|msg| msg.entry_id);
 
         // Compute deterministic SHA-256 fingerprint over the immutable active prefix.
-        let serialized_prefix = serde_json::to_vec(prefix_msgs).unwrap_or_default();
+        let serialized_prefix = serde_json::to_vec(prefix_msgs).map_err(|error| {
+            MiddlewareError::InvalidConstraint(format!("cannot fingerprint the prefix: {error}"))
+        })?;
         let prefix_digest = ContentDigest::sha256_of(&serialized_prefix);
         let cache_prefix_fingerprint =
             PromptPrefixFingerprint::new(format!("prefix:{}", prefix_digest.as_hex()))

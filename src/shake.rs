@@ -884,7 +884,7 @@ impl ShakeCompaction {
             ));
         }
 
-        // 7. End-to-end post-apply verification (H28 + H30):
+        // 7. End-to-end post-apply verification:
         //    Apply the overlay, measure the ACTUAL projected transcript token cost with
         //    `estimate_transcript_tokens`, and verify BOTH planned and actual costs satisfy
         //    `5 * cost <= 4 * context_limit` and `!should_trigger_shake(cost, context_limit)`.
@@ -896,7 +896,9 @@ impl ShakeCompaction {
             &stages_executed,
             &actions,
         ))
-        .unwrap_or_default();
+        .map_err(|error| {
+            MiddlewareError::InvalidConstraint(format!("cannot digest the overlay: {error}"))
+        })?;
         let overlay = CompactionOverlay {
             source_revision: req.source_revision,
             context_limit: req.context_limit,
