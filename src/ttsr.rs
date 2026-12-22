@@ -395,10 +395,16 @@ impl Middleware for TtsrRuleEngine {
             });
         }
 
+        // Contributions wait in the queue for `contribute_prompt`, so none of them may take the
+        // place of a rewrite.
+        let is_rewrite = |proposal: &MiddlewareProposal| {
+            matches!(proposal, MiddlewareProposal::RewriteToolArguments { .. })
+        };
+        let chosen = eval.proposals.iter().position(is_rewrite).unwrap_or(0);
         Ok(eval
             .proposals
             .into_iter()
-            .next()
+            .nth(chosen)
             .unwrap_or(MiddlewareProposal::AllowUnchanged))
     }
 

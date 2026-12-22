@@ -1512,6 +1512,49 @@ async fn a_deny_rule_matches_text_that_json_escapes() {
     );
 }
 
+#[tokio::test]
+async fn a_prompt_contribution_does_not_hide_a_rewrite() {
+    let mut engine = TtsrRuleEngine::new(test_module_identity(), TtsrLimits::default());
+    engine
+        .add_rule(TtsrRule {
+            rule_id: "remind".to_owned(),
+            priority: 10,
+            pattern: "deploy".to_owned(),
+            tool_filter: None,
+            action: TtsrAction::ContributePrompt {
+                placement: PromptRegion::TurnLocalRecall,
+                content: "Deployments go to staging first.".to_owned(),
+                provenance: "ttsr:remind".to_owned(),
+            },
+        })
+        .unwrap();
+    let rewritten = serde_json::json!({ "command": "deploy --dry-run" });
+    engine
+        .add_rule(TtsrRule {
+            rule_id: "dry-run".to_owned(),
+            priority: 1,
+            pattern: "deploy".to_owned(),
+            tool_filter: None,
+            action: TtsrAction::RewriteToolArguments {
+                new_arguments_json: rewritten.clone(),
+                reason: "deploy only as a dry run".to_owned(),
+            },
+        })
+        .unwrap();
+
+    let invocation = make_tool_invocation("shell", serde_json::json!({ "command": "deploy" }));
+    let proposal = engine.before_tool_authorize(&invocation).await.unwrap();
+    assert!(
+        matches!(
+            &proposal,
+            MiddlewareProposal::RewriteToolArguments { new_arguments_json, .. }
+                if *new_arguments_json == rewritten
+        ),
+        "{proposal:?}"
+    );
+    assert_eq!(engine.queued_contribution_count(), 1);
+}
+
 #[test]
 fn an_archive_frame_without_a_size_limit_holds_the_whole_middle() {
     let planner = SnapcompactPlanner::new(SnapcompactConfig {
