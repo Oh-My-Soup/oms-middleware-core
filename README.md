@@ -8,7 +8,7 @@ Middleware for [OMS](https://github.com/Oh-My-Soup/oms-next): plan and explore m
 oms-next module enable middleware --apply
 ```
 
-- Choose the mode with `--mode normal|plan|explore`, `mode` in `~/.config/oms-next/config.toml`, or `/mode` in the TUI.
+- Choose the mode with `--mode normal|plan|explore`, `mode` in the `config.toml` of `oms-next`, or `/mode` in the TUI.
 - Under `oms-next`, both `plan` and `explore` deny tools that write or execute.
 - `oms-next` wires in only the mode gate. The crate also provides `ShakeCompaction`, `HandoffCompaction`, `SnapcompactPlanner` and `TtsrRuleEngine` as library types.
 
