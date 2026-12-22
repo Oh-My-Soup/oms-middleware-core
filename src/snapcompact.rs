@@ -261,7 +261,7 @@ impl SnapcompactPlanner {
             foveated = false;
             let mut offset = 0usize;
             while offset < char_len {
-                let end = (offset + hq_cap).min(char_len);
+                let end = offset.saturating_add(hq_cap).min(char_len);
                 let tier = if raw_frames.len() < HQ_HEAD_FRAMES {
                     FrameQualityTier::HighQualityHead
                 } else {
@@ -282,7 +282,7 @@ impl SnapcompactPlanner {
             // 1. First 3 HQ Head frames.
             let mut offset = 0usize;
             for _ in 0..HQ_HEAD_FRAMES {
-                let end = (offset + hq_cap).min(char_len);
+                let end = offset.saturating_add(hq_cap).min(char_len);
                 raw_frames.push(PlannedFrame {
                     frame_index: raw_frames.len(),
                     tier: FrameQualityTier::HighQualityHead,
@@ -300,7 +300,7 @@ impl SnapcompactPlanner {
 
             // 3. Denser Middle frames covering `[offset, middle_end)`.
             while offset < middle_end {
-                let end = (offset + dense_cap).min(middle_end);
+                let end = offset.saturating_add(dense_cap).min(middle_end);
                 raw_frames.push(PlannedFrame {
                     frame_index: raw_frames.len(),
                     tier: FrameQualityTier::DenseMiddle,
@@ -314,7 +314,7 @@ impl SnapcompactPlanner {
 
             // 4. Final 3 HQ Tail frames covering `[middle_end, char_len)`.
             while offset < char_len {
-                let end = (offset + hq_cap).min(char_len);
+                let end = offset.saturating_add(hq_cap).min(char_len);
                 raw_frames.push(PlannedFrame {
                     frame_index: raw_frames.len(),
                     tier: FrameQualityTier::HighQualityTail,

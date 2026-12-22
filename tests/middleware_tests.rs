@@ -1462,3 +1462,26 @@ fn h28_h30_shake_multi_block_message_never_duplicates_excerpts_and_satisfies_bud
     assert!(fits_hysteresis_budget(actual_cost, context_limit));
     assert!(!should_trigger_compaction(actual_cost, context_limit));
 }
+
+// ============================================================================
+// Stream rules see what the tool gets, and archive frames have a limit
+// ============================================================================
+
+#[test]
+fn an_archive_frame_without_a_size_limit_holds_the_whole_middle() {
+    let planner = SnapcompactPlanner::new(SnapcompactConfig {
+        hq_chars_per_frame_override: Some(1),
+        dense_chars_per_frame_override: Some(usize::MAX),
+        ..SnapcompactConfig::default()
+    });
+    let plan = planner.plan(ProviderFamily::Anthropic, "0123456789");
+    let spans: Vec<(usize, usize)> = plan
+        .frames
+        .iter()
+        .map(|frame| (frame.char_start, frame.char_end))
+        .collect();
+    assert_eq!(
+        spans,
+        [(0, 1), (1, 2), (2, 3), (3, 7), (7, 8), (8, 9), (9, 10)]
+    );
+}
