@@ -543,6 +543,101 @@ fn handoff_keeps_undeclared_tool_call_and_result_together() {
     );
 }
 
+#[test]
+fn handoff_preserves_max_cut_and_aligns_inclusive_warm_prefix_boundaries() {
+    let handoff = HandoffCompaction::new();
+    let config = HandoffConfig {
+        keep_recent_entries: 2,
+        max_summary_tokens: 512,
+        module_identity: test_module_identity(),
+        scope: ExecutionContextScope::UserGlobal,
+        priority: 50,
+    };
+
+    // 1. Provider-style 0-based inclusive warm boundaries (`[1, 3]`) over a transcript whose
+    //    opening atomic exchange is `[entry 1, entry 2]` must cut cleanly at index `2`.
+    let initial_exchange_messages = vec![
+        tool_call_msg(1, 1, "read_file", serde_json::json!({ "path": "lib.rs" })),
+        tool_result_msg(2, 1, "read_file", "pub fn ok() {}", serde_json::json!({})),
+        text_msg(3, MessageRole::User, "Follow-up question"),
+        text_msg(4, MessageRole::Assistant, "Final reply"),
+    ];
+    let provider_constraints = ProjectionConstraints {
+        atomic_exchange_groups: vec![vec![1, 2]],
+        warm_prefix_boundaries: vec![1, 3],
+        ..ProjectionConstraints::default()
+    };
+    let req = handoff
+        .build_side_request(
+            &initial_exchange_messages,
+            1,
+            1,
+            &provider_constraints,
+            &config,
+        )
+        .expect("inclusive warm boundary at end of [1, 2] must produce valid cut at index 2");
+    assert_eq!(req.prefix_entry_ids, vec![1, 2]);
+    assert_eq!(req.kept_tail_entry_ids, vec![3, 4]);
+    assert_eq!(req.first_kept_entry_id, Some(3));
+
+    // 2. Even when a warm boundary lands strictly inside the opening atomic exchange (`0 -> cut 1`),
+    //    `max_cut = 2` must stay intact so the search can advance to the valid cut `2`.
+    let mid_exchange_warm = ProjectionConstraints {
+        atomic_exchange_groups: vec![vec![1, 2]],
+        warm_prefix_boundaries: vec![0],
+        ..ProjectionConstraints::default()
+    };
+    let advanced = handoff
+        .build_side_request(
+            &initial_exchange_messages,
+            1,
+            1,
+            &mid_exchange_warm,
+            &config,
+        )
+        .expect("mid-exchange warm boundary must not collapse max_cut");
+    assert_eq!(advanced.prefix_entry_ids, vec![1, 2]);
+    assert_eq!(advanced.kept_tail_entry_ids, vec![3, 4]);
+
+    // 3. Inclusive boundary `0` after a leading message aligns cleanly to `messages[..1]`.
+    let plain_messages = vec![
+        text_msg(1, MessageRole::User, "Turn 1"),
+        text_msg(2, MessageRole::Assistant, "Turn 2"),
+        text_msg(3, MessageRole::User, "Turn 3"),
+        text_msg(4, MessageRole::Assistant, "Turn 4"),
+    ];
+    let boundary_zero = ProjectionConstraints {
+        warm_prefix_boundaries: vec![0],
+        ..ProjectionConstraints::default()
+    };
+    let after_first = handoff
+        .build_side_request(&plain_messages, 1, 1, &boundary_zero, &config)
+        .expect("inclusive boundary 0 must align after index 0");
+    assert_eq!(after_first.prefix_entry_ids, vec![1]);
+    assert_eq!(after_first.kept_tail_entry_ids, vec![2, 3, 4]);
+
+    // 4. When a larger warm boundary (`2 -> cut 3`) splits an atomic group `[3, 4]` but an earlier
+    //    warm boundary (`1 -> cut 2`) is a valid cut, pick the valid warm boundary.
+    let mixed_messages = vec![
+        text_msg(1, MessageRole::User, "Question 1"),
+        text_msg(2, MessageRole::Assistant, "Answer 1"),
+        tool_call_msg(3, 1, "read_file", serde_json::json!({ "path": "a.rs" })),
+        tool_result_msg(4, 1, "read_file", "contents", serde_json::json!({})),
+        text_msg(5, MessageRole::User, "Question 2"),
+        text_msg(6, MessageRole::Assistant, "Answer 2"),
+    ];
+    let mixed_constraints = ProjectionConstraints {
+        atomic_exchange_groups: vec![vec![3, 4]],
+        warm_prefix_boundaries: vec![1, 2],
+        ..ProjectionConstraints::default()
+    };
+    let aligned_valid = handoff
+        .build_side_request(&mixed_messages, 1, 1, &mixed_constraints, &config)
+        .expect("valid earlier warm boundary should be selected over mid-exchange boundary");
+    assert_eq!(aligned_valid.prefix_entry_ids, vec![1, 2]);
+    assert_eq!(aligned_valid.kept_tail_entry_ids, vec![3, 4, 5, 6]);
+}
+
 // ============================================================================
 // 3. SnapcompactPlanner Tests
 // ============================================================================
