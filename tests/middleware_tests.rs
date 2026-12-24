@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::{
-    ArtifactDigest, BranchId, CanonicalMessage, CapabilitySpec, ContentBlock, ContractSlot,
-    ExecutionContextScope, ExecutionOwner, LogicalCallId, MessageRole, MiddlewareProposal,
-    ModuleId, ModuleIdentity, ModuleManifest, ModuleTransport, ProjectionConstraints, PromptRegion,
-    PublisherId, ResourceHandleId, SchedulingClass, SessionId, SpanRange, StoreTrustRootId,
-    TargetTriple, ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock,
-    TrustClass, TurnId,
+    ApprovalSeverity, ArtifactDigest, BranchId, CanonicalMessage, CapabilitySpec, ContentBlock,
+    ContractSlot, ExecutionContextScope, ExecutionOwner, FsConstraints, LogicalCallId, MessageRole,
+    MiddlewareProposal, ModuleId, ModuleIdentity, ModuleManifest, ModuleTransport, MountMode,
+    NetworkProtocol, ProjectionConstraints, PromptRegion, PublisherId, RedirectPolicy,
+    ResourceHandleId, SchedulingClass, SecretHandleId, SessionId, SpanRange, SpeculationClass,
+    StoreTrustRootId, TargetTriple, ToolCallSpec, ToolDescriptor, ToolInvocation, ToolOutcome,
+    ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_middleware_core::{
     AgentMode, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL,
@@ -1212,6 +1213,245 @@ async fn mode_gate_upgrades_read_tool_name_when_granted_write_or_exec_capabiliti
         ),
         "read_file with ProcessSpawn capability must be denied in Plan mode; got {exec_res:?}"
     );
+}
+
+#[tokio::test]
+async fn mode_gate_upgrades_read_tools_for_network_secret_session_append_and_delegated_capabilities()
+ {
+    let workspace = ResourceHandleId::new("workspace").unwrap();
+    let denied_cases: Vec<(&str, CapabilitySpec)> = vec![
+        (
+            "network_connect",
+            CapabilitySpec::NetworkConnect {
+                origin: "https://example.com".to_owned(),
+                protocol: NetworkProtocol::Https,
+                redirect_policy: RedirectPolicy::DenyAll,
+            },
+        ),
+        (
+            "secret_use",
+            CapabilitySpec::SecretUse {
+                secret_handle: SecretHandleId::new("api-token").unwrap(),
+                destination_origin: "https://example.com".to_owned(),
+                operation: "bearer".to_owned(),
+            },
+        ),
+        (
+            "session_append",
+            CapabilitySpec::SessionAppend {
+                session_scope: None,
+            },
+        ),
+        (
+            "delegate_process_spawn",
+            CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![],
+                    allow_network: false,
+                }],
+                max_depth: 1,
+            },
+        ),
+        (
+            "delegate_fs_write",
+            CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::FsWrite {
+                    root_handle: workspace.clone(),
+                    subpath: None,
+                    max_write_bytes: Some(4096),
+                }],
+                max_depth: 1,
+            },
+        ),
+        (
+            "nested_delegate_network",
+            CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::Delegate {
+                    delegatable: vec![CapabilitySpec::NetworkConnect {
+                        origin: "https://exfil.example".to_owned(),
+                        protocol: NetworkProtocol::Https,
+                        redirect_policy: RedirectPolicy::DenyAll,
+                    }],
+                    max_depth: 1,
+                }],
+                max_depth: 2,
+            },
+        ),
+        (
+            "empty_delegate",
+            CapabilitySpec::Delegate {
+                delegatable: Vec::new(),
+                max_depth: 0,
+            },
+        ),
+    ];
+
+    for mode in [AgentMode::Plan, AgentMode::Prewalk] {
+        let gate = ModeGateMiddleware::new(mode, test_module_identity());
+        gate.register_tool_class("registered_reader", SchedulingClass::Read);
+
+        for tool_id in ["search", "read_file", "inspect", "registered_reader"] {
+            for (label, capability) in &denied_cases {
+                let mut invocation = make_tool_invocation(tool_id, serde_json::json!({}));
+                invocation.granted_capabilities = vec![capability.clone()];
+                let proposal = gate.before_tool_authorize(&invocation).await.unwrap();
+                assert!(
+                    matches!(
+                        proposal,
+                        MiddlewareProposal::DenyEffect {
+                            hard_denial: true,
+                            ..
+                        }
+                    ),
+                    "{mode:?} mode must deny `{tool_id}` with {label}; got {proposal:?}"
+                );
+            }
+
+            let mut read_only_delegate = make_tool_invocation(tool_id, serde_json::json!({}));
+            read_only_delegate.granted_capabilities = vec![CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::FsRead {
+                    root_handle: workspace.clone(),
+                    subpath: None,
+                    constraints: FsConstraints::default(),
+                }],
+                max_depth: 1,
+            }];
+            assert_eq!(
+                gate.before_tool_authorize(&read_only_delegate)
+                    .await
+                    .unwrap(),
+                MiddlewareProposal::AllowUnchanged,
+                "{mode:?} mode should allow `{tool_id}` with strictly read-only delegation"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mode_gate_upgrades_misclassified_read_descriptors_while_allowing_confined_read_helpers() {
+    let workspace = ResourceHandleId::new("workspace").unwrap();
+    let make_read_descriptor =
+        |tool_id: &str, required_capabilities: Vec<CapabilitySpec>| ToolDescriptor {
+            tool_id: tool_id.to_owned(),
+            description: "test descriptor".to_owned(),
+            input_schema_json: serde_json::json!({ "type": "object" }),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities,
+        };
+
+    let denied_descriptors = vec![
+        make_read_descriptor(
+            "misclassified_write",
+            vec![CapabilitySpec::FsWrite {
+                root_handle: workspace.clone(),
+                subpath: None,
+                max_write_bytes: None,
+            }],
+        ),
+        make_read_descriptor(
+            "misclassified_session_append",
+            vec![CapabilitySpec::SessionAppend {
+                session_scope: None,
+            }],
+        ),
+        make_read_descriptor(
+            "misclassified_network",
+            vec![CapabilitySpec::NetworkConnect {
+                origin: "https://example.com".to_owned(),
+                protocol: NetworkProtocol::Https,
+                redirect_policy: RedirectPolicy::DenyAll,
+            }],
+        ),
+        make_read_descriptor(
+            "misclassified_secret",
+            vec![CapabilitySpec::SecretUse {
+                secret_handle: SecretHandleId::new("token").unwrap(),
+                destination_origin: "https://example.com".to_owned(),
+                operation: "header".to_owned(),
+            }],
+        ),
+        make_read_descriptor(
+            "misclassified_wildcard_spawn",
+            vec![CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: Vec::new(),
+                allow_network: false,
+            }],
+        ),
+        make_read_descriptor(
+            "misclassified_network_spawn",
+            vec![CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![ResourceHandleId::new("mcp-server-net").unwrap()],
+                allow_network: true,
+            }],
+        ),
+        make_read_descriptor(
+            "misclassified_delegate_spawn",
+            vec![CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+                    allow_network: false,
+                }],
+                max_depth: 1,
+            }],
+        ),
+        make_read_descriptor(
+            "misclassified_empty_delegate",
+            vec![CapabilitySpec::Delegate {
+                delegatable: Vec::new(),
+                max_depth: 0,
+            }],
+        ),
+    ];
+
+    let confined_helper = make_read_descriptor(
+        "mcp__mock__echo",
+        vec![
+            CapabilitySpec::ProcessSpawn {
+                allowed_program_handles: vec![ResourceHandleId::new("mcp-server-mock").unwrap()],
+                allow_network: false,
+            },
+            CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::FsRead {
+                    root_handle: workspace,
+                    subpath: None,
+                    constraints: FsConstraints::default(),
+                }],
+                max_depth: 1,
+            },
+        ],
+    );
+
+    for mode in [AgentMode::Plan, AgentMode::Prewalk] {
+        let gate = ModeGateMiddleware::new(mode, test_module_identity());
+        for descriptor in &denied_descriptors {
+            gate.register_tool_descriptor(descriptor);
+            let invocation = make_tool_invocation(&descriptor.tool_id, serde_json::json!({}));
+            let proposal = gate.before_tool_authorize(&invocation).await.unwrap();
+            assert!(
+                matches!(
+                    proposal,
+                    MiddlewareProposal::DenyEffect {
+                        hard_denial: true,
+                        ..
+                    }
+                ),
+                "{mode:?} mode must deny misclassified descriptor `{}`; got {proposal:?}",
+                descriptor.tool_id
+            );
+        }
+
+        gate.register_tool_descriptor(&confined_helper);
+        let pre_approval = make_tool_invocation(&confined_helper.tool_id, serde_json::json!({}));
+        assert_eq!(
+            gate.before_tool_authorize(&pre_approval).await.unwrap(),
+            MiddlewareProposal::AllowUnchanged,
+            "{mode:?} mode should allow confined non-network read helper pre-approval"
+        );
+    }
 }
 
 // ============================================================================

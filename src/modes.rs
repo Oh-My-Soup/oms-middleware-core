@@ -139,9 +139,28 @@ impl ModeGateMiddleware {
         guard.prewalk_target_mode = target;
     }
 
-    /// Register a tool's explicit [`SchedulingClass`] from its [`ToolDescriptor`].
+    /// Register a tool's effective [`SchedulingClass`] from its [`ToolDescriptor`].
+    ///
+    /// Upgrades the declared `scheduling_class` when `required_capabilities` include mutating,
+    /// network, secret, unrestricted process-spawn, or non-read delegation capabilities.
+    /// Top-level `ProcessSpawn` scoped to explicit program handles without network access
+    /// preserves the descriptor's declared class so confined read-only helper tools (such as
+    /// read-only MCP bridges, LSP, and desktop observation) remain callable in read-only modes.
     pub fn register_tool_descriptor(&self, descriptor: &ToolDescriptor) {
-        self.register_tool_class(&descriptor.tool_id, descriptor.scheduling_class);
+        let mut effective = descriptor.scheduling_class;
+        for capability in &descriptor.required_capabilities {
+            if matches!(
+                capability,
+                CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles,
+                    allow_network: false,
+                } if !allowed_program_handles.is_empty()
+            ) {
+                continue;
+            }
+            effective = max_scheduling_class(effective, capability_scheduling_class(capability));
+        }
+        self.register_tool_class(&descriptor.tool_id, effective);
     }
 
     /// Register a `tool_id -> SchedulingClass` mapping for mode-gate evaluation.
@@ -210,44 +229,67 @@ impl ModeGateMiddleware {
         state: &ModeGateState,
         invocation: &ToolInvocation,
     ) -> SchedulingClass {
-        let base_class = if let Some(&class) = state.tool_classes.get(&invocation.tool_id) {
-            class
-        } else if !invocation.granted_capabilities.is_empty()
-            && invocation.granted_capabilities.iter().all(|capability| {
-                matches!(
-                    capability,
-                    CapabilitySpec::FsRead { .. }
-                        | CapabilitySpec::SessionRead { .. }
-                        | CapabilitySpec::ArtifactRead { .. }
-                )
-            })
-        {
-            SchedulingClass::Read
-        } else {
+        let mut class = if let Some(&registered) = state.tool_classes.get(&invocation.tool_id) {
+            registered
+        } else if invocation.granted_capabilities.is_empty() {
             // Fail closed for unrecognized tools in restricted modes.
             SchedulingClass::Exec
+        } else {
+            SchedulingClass::Read
         };
 
-        // Always upgrade inferred scheduling class when granted capabilities include
-        // `ProcessSpawn` or `FsWrite`, even if `tool_id` matches a built-in read name!
-        if invocation
-            .granted_capabilities
-            .iter()
-            .any(|capability| matches!(capability, CapabilitySpec::ProcessSpawn { .. }))
-        {
-            return SchedulingClass::Exec;
-        }
-        if invocation
-            .granted_capabilities
-            .iter()
-            .any(|capability| matches!(capability, CapabilitySpec::FsWrite { .. }))
-            && base_class == SchedulingClass::Read
-        {
-            return SchedulingClass::Write;
+        // Always upgrade inferred scheduling class when granted capabilities include any
+        // mutating, external-effect, or non-read delegated capability, even if `tool_id`
+        // matches a built-in or registered read name.
+        for capability in &invocation.granted_capabilities {
+            class = max_scheduling_class(class, capability_scheduling_class(capability));
         }
 
-        base_class
+        class
     }
+}
+
+const fn scheduling_class_rank(class: SchedulingClass) -> u8 {
+    match class {
+        SchedulingClass::Read => 0,
+        SchedulingClass::Write => 1,
+        SchedulingClass::Exec => 2,
+    }
+}
+
+const fn max_scheduling_class(left: SchedulingClass, right: SchedulingClass) -> SchedulingClass {
+    if scheduling_class_rank(left) >= scheduling_class_rank(right) {
+        left
+    } else {
+        right
+    }
+}
+
+fn capability_scheduling_class(root: &CapabilitySpec) -> SchedulingClass {
+    let mut class = SchedulingClass::Read;
+    let mut pending = vec![root];
+    while let Some(capability) = pending.pop() {
+        match capability {
+            CapabilitySpec::FsRead { .. }
+            | CapabilitySpec::SessionRead { .. }
+            | CapabilitySpec::ArtifactRead { .. } => {}
+            CapabilitySpec::FsWrite { .. } | CapabilitySpec::SessionAppend { .. } => {
+                class = max_scheduling_class(class, SchedulingClass::Write);
+            }
+            CapabilitySpec::ProcessSpawn { .. }
+            | CapabilitySpec::NetworkConnect { .. }
+            | CapabilitySpec::SecretUse { .. } => {
+                return SchedulingClass::Exec;
+            }
+            CapabilitySpec::Delegate { delegatable, .. } => {
+                if delegatable.is_empty() {
+                    return SchedulingClass::Exec;
+                }
+                pending.extend(delegatable);
+            }
+        }
+    }
+    class
 }
 
 #[async_trait]
