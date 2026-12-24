@@ -7,12 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::{
     ApprovalSeverity, ArtifactDigest, BranchId, CanonicalMessage, CapabilitySpec, ContentBlock,
-    ContractSlot, ExecutionContextScope, ExecutionOwner, FsConstraints, LogicalCallId, MessageRole,
-    MiddlewareProposal, ModuleId, ModuleIdentity, ModuleManifest, ModuleTransport, MountMode,
-    NetworkProtocol, ProjectionConstraints, PromptRegion, PublisherId, RedirectPolicy,
-    ResourceHandleId, SchedulingClass, SecretHandleId, SessionId, SpanRange, SpeculationClass,
-    StoreTrustRootId, TargetTriple, ToolCallSpec, ToolDescriptor, ToolInvocation, ToolOutcome,
-    ToolOutput, ToolResultBlock, TrustClass, TurnId,
+    ContentDigest, ContractSlot, ExecutionContextScope, ExecutionOwner, FsConstraints,
+    LogicalCallId, MessageRole, MiddlewareProposal, ModuleId, ModuleIdentity, ModuleManifest,
+    ModuleTransport, MountMode, NetworkProtocol, ProjectionConstraints, PromptContribution,
+    PromptRegion, PublisherId, RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId,
+    SessionId, SpanRange, SpeculationClass, StoreTrustRootId, TargetTriple, ToolCallSpec,
+    ToolDescriptor, ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_middleware_core::{
     AgentMode, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL,
@@ -1793,6 +1793,105 @@ async fn a_prompt_contribution_does_not_hide_a_rewrite() {
         "{proposal:?}"
     );
     assert_eq!(engine.queued_contribution_count(), 1);
+}
+
+#[tokio::test]
+async fn ttsr_contributes_queued_prompts_across_project_profile_and_user_global_scopes() {
+    let mut engine = TtsrRuleEngine::new(test_module_identity(), TtsrLimits::default());
+    engine
+        .add_rule(TtsrRule {
+            rule_id: "remind-cargo".to_owned(),
+            priority: 10,
+            pattern: "cargo".to_owned(),
+            tool_filter: None,
+            action: TtsrAction::ContributePrompt {
+                placement: PromptRegion::TurnLocalRecall,
+                content: "Run cargo test with --locked.".to_owned(),
+                provenance: "ttsr:remind-cargo".to_owned(),
+            },
+        })
+        .unwrap();
+
+    let session_one = SessionId::new(1);
+    let session_two = SessionId::new(2);
+    let branch_one = BranchId::new(1);
+    let branch_two = BranchId::new(2);
+    let project_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"oms-workspace"),
+        label: Some("oms-middleware-core".to_owned()),
+    };
+    let profile_scope = ExecutionContextScope::Profile {
+        profile_id: "default".to_owned(),
+    };
+    let session_scope = ExecutionContextScope::Session {
+        session_id: session_one,
+        branch_id: branch_one,
+    };
+
+    for caller_scope in [
+        &project_scope,
+        &profile_scope,
+        &ExecutionContextScope::UserGlobal,
+        &session_scope,
+    ] {
+        let mut invocation =
+            make_tool_invocation("shell", serde_json::json!({ "command": "cargo build" }));
+        invocation.session_id = session_one;
+        invocation.branch_id = branch_one;
+        let _ = engine.before_tool_authorize(&invocation).await.unwrap();
+        assert_eq!(engine.queued_contribution_count(), 1);
+
+        let drained = engine
+            .contribute_prompt(session_one, branch_one, caller_scope)
+            .await
+            .unwrap();
+        assert_eq!(
+            drained.len(),
+            1,
+            "contribute_prompt must drain queued TTSR contributions for scope {caller_scope:?}"
+        );
+        assert_eq!(drained[0].contribution_id, "ttsr-remind-cargo");
+        assert_eq!(drained[0].scope, session_scope);
+        assert_eq!(engine.queued_contribution_count(), 0);
+    }
+
+    // Other sessions and branches MUST NOT drain session_one / branch_one's queued contributions.
+    let mut invocation =
+        make_tool_invocation("shell", serde_json::json!({ "command": "cargo test" }));
+    invocation.session_id = session_one;
+    invocation.branch_id = branch_one;
+    let _ = engine.before_tool_authorize(&invocation).await.unwrap();
+    assert_eq!(engine.queued_contribution_count(), 1);
+
+    assert_eq!(
+        engine
+            .contribute_prompt(session_two, branch_one, &project_scope)
+            .await
+            .unwrap(),
+        [] as [PromptContribution; 0]
+    );
+    assert_eq!(
+        engine
+            .contribute_prompt(session_one, branch_two, &project_scope)
+            .await
+            .unwrap(),
+        [] as [PromptContribution; 0]
+    );
+    assert_eq!(
+        engine
+            .contribute_prompt(session_two, branch_one, &session_scope)
+            .await
+            .unwrap(),
+        [] as [PromptContribution; 0]
+    );
+    assert_eq!(engine.queued_contribution_count(), 1);
+
+    let owned = engine
+        .contribute_prompt(session_one, branch_one, &project_scope)
+        .await
+        .unwrap();
+    assert_eq!(owned.len(), 1);
+    assert_eq!(engine.queued_contribution_count(), 0);
 }
 
 #[test]
