@@ -1,23 +1,94 @@
 //! Cache-friendly side-request handoff compaction (`HandoffCompaction`) emitting immutable
 //! `CompactionEpoch` summary boundaries (RFC-0001 §4.4 Slot 2 & Slot 5).
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::{self, Write as _},
+};
 
 use oms_compaction_kernel::{
     ShakeSpanItem, find_valid_middle_cut as kernel_find_valid_middle_cut,
     is_valid_exchange_cut as kernel_is_valid_exchange_cut,
 };
 use oms_contracts::{
-    BlobRef, CanonicalMessage, ContentDigest, ExecutionContextScope, ModuleIdentity,
-    ProjectionConstraints, PromptContribution, PromptPrefixFingerprint, PromptRegion, SpanRange,
-    TrustClass,
+    BlobRef, BranchId, CanonicalMessage, CompactionMode, ContentBlock, ContentDigest,
+    ExecutionContextScope, MessageRole, ModuleIdentity, ProjectionConstraints, PromptContribution,
+    PromptPrefixFingerprint, PromptRegion, SessionId, SpanRange, ToolOutcome, TrustClass,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{error::MiddlewareError, shake::collect_atomic_groups};
+use crate::{
+    error::MiddlewareError, plan_mode::PlanCompactionProtection, shake::collect_atomic_groups,
+};
 
 /// Default prompt appended at the tail of the active cached prefix during a side-request handoff.
 pub const DEFAULT_HANDOFF_PROMPT: &str = "Summarize the preceding session history into a concise, factual compaction handoff covering completed work, active constraints, key file paths, and pending tasks. Do not invoke tools.";
+
+/// Structured prompt guidance for offline deterministic `CompactionMode::LocalHandoff`.
+pub const DEFAULT_LOCAL_HANDOFF_PROMPT: &str = "Synthesize a deterministic local continuation handoff capturing user goals, key assistant findings, tool outcomes, protected plan paths, and open work without external model calls.";
+
+/// Input payload bridging `oms-runtime::HandoffCompactionContext` into [`HandoffCompaction`]
+/// without requiring a direct crate dependency on `oms-runtime`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffHookInput {
+    pub session_id: SessionId,
+    pub branch_id: BranchId,
+    pub mode: CompactionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<String>,
+    pub summary_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structured_artifact: Option<serde_json::Value>,
+    pub before_tokens: u64,
+    pub context_limit_tokens: u64,
+    #[serde(default)]
+    pub dropped_entry_ids: Vec<u64>,
+    #[serde(default)]
+    pub retained_entry_ids: Vec<u64>,
+    /// Active plan paths (from [`crate::PlanModeState::protected_plan_paths`]) to carry across
+    /// the compaction boundary.
+    #[serde(default)]
+    pub protected_plan_paths: Vec<String>,
+}
+
+/// Decision returned by [`HandoffCompaction::evaluate_hook`], mapping 1:1 to
+/// `oms-runtime::HandoffCompactionDecision`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum HandoffHookOutcome {
+    /// Proceed with the generated summary unchanged.
+    Accept,
+    /// Replace the generated summary text and structured continuation artifact before commit.
+    ReplaceSummary {
+        summary_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structured_artifact: Option<serde_json::Value>,
+    },
+    /// Abort compaction fail-closed without mutating storage or active projection.
+    Abort { reason: String },
+}
+
+/// Borrowed request inputs for Wave 0 mode-aware handoff planning (`CompactionMode::Handoff`
+/// and `CompactionMode::LocalHandoff`).
+#[derive(Debug, Clone, Copy)]
+pub struct HandoffPlanRequest<'a> {
+    pub messages: &'a [CanonicalMessage],
+    pub source_revision: u64,
+    pub current_revision: u64,
+    pub mode: CompactionMode,
+    pub focus: Option<&'a str>,
+    pub constraints: &'a ProjectionConstraints,
+    pub plan_protection: Option<&'a PlanCompactionProtection>,
+}
+
+/// Complete offline local-handoff result emitted by [`HandoffCompaction::build_local_handoff_boundary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalHandoffResult {
+    pub mode: CompactionMode,
+    pub side_request: HandoffSideRequest,
+    pub boundary: CompactionEpochBoundary,
+    pub structured_artifact: serde_json::Value,
+}
 
 /// Configuration for [`HandoffCompaction`].
 #[derive(Debug, Clone)]
@@ -69,6 +140,214 @@ pub struct HandoffCompaction;
 impl HandoffCompaction {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Returns `true` for Wave 0 [`CompactionMode`]s handled by [`HandoffCompaction`]
+    /// (`CompactionMode::Handoff` and `CompactionMode::LocalHandoff`).
+    pub const fn supports_mode(mode: CompactionMode) -> bool {
+        matches!(mode, CompactionMode::Handoff | CompactionMode::LocalHandoff)
+    }
+
+    /// Build the canonical handoff prompt for `mode` with optional user `focus` guidance.
+    pub fn handoff_prompt_for_mode(mode: CompactionMode, focus: Option<&str>) -> String {
+        let base = match mode {
+            CompactionMode::LocalHandoff => DEFAULT_LOCAL_HANDOFF_PROMPT,
+            CompactionMode::Handoff | CompactionMode::Soft | CompactionMode::Shake => {
+                DEFAULT_HANDOFF_PROMPT
+            }
+        };
+        let Some(trimmed_focus) = focus.map(str::trim).filter(|text| !text.is_empty()) else {
+            return base.to_owned();
+        };
+        format!("{base} Focus specifically on: {trimmed_focus}")
+    }
+
+    /// Mode-checked [`Self::build_side_request`] helper for `CompactionMode::Handoff` and
+    /// `CompactionMode::LocalHandoff`, stamping the prompt with optional `focus` guidance and
+    /// automatically protecting active plan reads when `req.plan_protection` is supplied.
+    pub fn build_side_request_for_mode(
+        &self,
+        req: &HandoffPlanRequest<'_>,
+        config: &HandoffConfig,
+    ) -> Result<HandoffSideRequest, MiddlewareError> {
+        if !Self::supports_mode(req.mode) {
+            return Err(MiddlewareError::InvalidConstraint(format!(
+                "HandoffCompaction only supports Handoff or LocalHandoff modes, got `{}`",
+                req.mode
+            )));
+        }
+        let mut effective_constraints = req.constraints.clone();
+        if let Some(protection) = req.plan_protection {
+            protection.apply_to_constraints(req.messages, &mut effective_constraints);
+        }
+        let mut request = self.build_side_request(
+            req.messages,
+            req.source_revision,
+            req.current_revision,
+            &effective_constraints,
+            config,
+        )?;
+        request.handoff_prompt = Self::handoff_prompt_for_mode(req.mode, req.focus);
+        Ok(request)
+    }
+
+    /// Evaluate a [`HandoffHookInput`] directly for Wave 1B `oms-runtime::HandoffCompactionHook`
+    /// integration with zero boilerplate.
+    ///
+    /// - Aborts fail-closed when `context_limit_tokens == 0` or `summary_text` is blank.
+    /// - Passes through non-handoff modes (`Soft`, `Shake`) unchanged with [`HandoffHookOutcome::Accept`].
+    /// - For `Handoff` / `LocalHandoff`, ensures deterministic structured continuation metadata
+    ///   and any active `protected_plan_paths` are attached cleanly via
+    ///   [`HandoffHookOutcome::ReplaceSummary`] when missing, or accepts as-is if already complete.
+    pub fn evaluate_hook(&self, input: &HandoffHookInput) -> HandoffHookOutcome {
+        if input.context_limit_tokens == 0 {
+            return HandoffHookOutcome::Abort {
+                reason: "handoff hook rejected zero context_limit_tokens".to_owned(),
+            };
+        }
+        if input.summary_text.trim().is_empty() {
+            return HandoffHookOutcome::Abort {
+                reason: "handoff summary text must not be empty".to_owned(),
+            };
+        }
+        if !Self::supports_mode(input.mode) {
+            return HandoffHookOutcome::Accept;
+        }
+
+        let mut summary_text = input.summary_text.trim_end().to_owned();
+        let mut modified = false;
+
+        let missing_plan_paths: Vec<&str> = input
+            .protected_plan_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|path| !path.is_empty() && !summary_text.contains(path))
+            .collect();
+        if !missing_plan_paths.is_empty() {
+            summary_text.push_str("\n\nProtected plan references:\n");
+            for path in &missing_plan_paths {
+                push_line(&mut summary_text, format_args!("- `{path}`"));
+            }
+            modified = true;
+        }
+
+        let summary_digest = ContentDigest::sha256_of(summary_text.as_bytes());
+        let needs_artifact = input.structured_artifact.is_none() || !missing_plan_paths.is_empty();
+        if !modified && !needs_artifact {
+            return HandoffHookOutcome::Accept;
+        }
+
+        let artifact = build_hook_structured_artifact(
+            input,
+            &summary_digest,
+            input.structured_artifact.as_ref(),
+        );
+        HandoffHookOutcome::ReplaceSummary {
+            summary_text,
+            structured_artifact: Some(artifact),
+        }
+    }
+
+    /// Emit an immutable [`CompactionEpochBoundary`] directly from a [`HandoffHookInput`]
+    /// (for wiring `oms-runtime::HandoffCompactionHook` commits to `PromptRegion::CompactionEpoch`).
+    pub fn emit_epoch_boundary_for_hook(
+        &self,
+        input: &HandoffHookInput,
+        epoch_id: u64,
+        source_revision: u64,
+        config: &HandoffConfig,
+    ) -> Result<CompactionEpochBoundary, MiddlewareError> {
+        if input.dropped_entry_ids.is_empty() {
+            return Err(MiddlewareError::EmptyHistory);
+        }
+        let (Some(&start_entry), Some(&end_entry)) = (
+            input.dropped_entry_ids.first(),
+            input.dropped_entry_ids.last(),
+        ) else {
+            return Err(MiddlewareError::EmptyHistory);
+        };
+        let summary_digest = ContentDigest::sha256_of(input.summary_text.as_bytes());
+        let cache_prefix_fingerprint =
+            PromptPrefixFingerprint::new(format!("prefix:{}", summary_digest.as_hex()))
+                .map_err(|err| MiddlewareError::InvalidConstraint(err.to_string()))?;
+        let side_request = HandoffSideRequest {
+            source_revision,
+            prefix_entry_ids: input.dropped_entry_ids.clone(),
+            kept_tail_entry_ids: input.retained_entry_ids.clone(),
+            compacted_span: SpanRange {
+                start_entry,
+                end_entry,
+            },
+            first_kept_entry_id: input.retained_entry_ids.first().copied(),
+            cache_prefix_fingerprint,
+            handoff_prompt: Self::handoff_prompt_for_mode(input.mode, input.focus.as_deref()),
+            max_summary_tokens: config.max_summary_tokens,
+        };
+        let estimated_cost = (input.summary_text.len() as u64)
+            .div_ceil(4)
+            .saturating_add(8);
+        self.emit_epoch_boundary(
+            &side_request,
+            epoch_id,
+            input.summary_text.clone(),
+            estimated_cost,
+            config,
+        )
+    }
+
+    /// Build a complete deterministic offline [`CompactionMode::LocalHandoff`] boundary without
+    /// invoking any remote model provider.
+    ///
+    /// Honors `req.constraints` (atomic exchange groups, protected spans, warm boundaries) and
+    /// optional `req.plan_protection`, synthesizes a bounded Markdown summary and structured
+    /// JSON artifact, and emits an immutable [`CompactionEpochBoundary`].
+    pub fn build_local_handoff_boundary(
+        &self,
+        req: &HandoffPlanRequest<'_>,
+        epoch_id: u64,
+        config: &HandoffConfig,
+    ) -> Result<LocalHandoffResult, MiddlewareError> {
+        if req.mode != CompactionMode::LocalHandoff {
+            return Err(MiddlewareError::InvalidConstraint(format!(
+                "build_local_handoff_boundary requires CompactionMode::LocalHandoff, got `{}`",
+                req.mode
+            )));
+        }
+
+        let side_request = self.build_side_request_for_mode(req, config)?;
+
+        let prefix_set: BTreeSet<u64> = side_request.prefix_entry_ids.iter().copied().collect();
+        let prefix_messages: Vec<&CanonicalMessage> = req
+            .messages
+            .iter()
+            .filter(|msg| prefix_set.contains(&msg.entry_id))
+            .collect();
+        let protected_paths = req
+            .plan_protection
+            .map_or(&[][..], |prot| prot.protected_plan_paths.as_slice());
+
+        let (summary_text, structured_artifact) = synthesize_local_handoff(
+            &prefix_messages,
+            &side_request,
+            req.focus,
+            protected_paths,
+            config.max_summary_tokens,
+        );
+        let estimated_cost = (summary_text.len() as u64).div_ceil(4).saturating_add(8);
+        let boundary = self.emit_epoch_boundary(
+            &side_request,
+            epoch_id,
+            summary_text,
+            estimated_cost,
+            config,
+        )?;
+
+        Ok(LocalHandoffResult {
+            mode: CompactionMode::LocalHandoff,
+            side_request,
+            boundary,
+            structured_artifact,
+        })
     }
 
     /// Build a cache-friendly [`HandoffSideRequest`] over `messages`.
@@ -294,4 +573,238 @@ fn build_handoff_span_items(
             }
         })
         .collect()
+}
+
+fn build_hook_structured_artifact(
+    input: &HandoffHookInput,
+    summary_digest: &ContentDigest,
+    existing: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut map = match existing {
+        Some(serde_json::Value::Object(existing_map)) => existing_map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    map.entry("kind".to_owned())
+        .or_insert_with(|| serde_json::Value::String("middleware_handoff_v1".to_owned()));
+    map.insert(
+        "mode".to_owned(),
+        serde_json::Value::String(input.mode.as_str().to_owned()),
+    );
+    map.insert(
+        "session_id".to_owned(),
+        serde_json::json!(input.session_id.as_u64()),
+    );
+    map.insert(
+        "branch_id".to_owned(),
+        serde_json::json!(input.branch_id.as_u64()),
+    );
+    map.insert(
+        "summary_digest".to_owned(),
+        serde_json::Value::String(summary_digest.as_hex().to_owned()),
+    );
+    map.insert(
+        "dropped_entry_ids".to_owned(),
+        serde_json::json!(input.dropped_entry_ids),
+    );
+    map.insert(
+        "retained_entry_ids".to_owned(),
+        serde_json::json!(input.retained_entry_ids),
+    );
+    if !input.protected_plan_paths.is_empty() {
+        map.insert(
+            "protected_plan_paths".to_owned(),
+            serde_json::json!(input.protected_plan_paths),
+        );
+    }
+    if let Some(focus) = &input.focus {
+        map.insert("focus".to_owned(), serde_json::Value::String(focus.clone()));
+    }
+    serde_json::Value::Object(map)
+}
+
+fn synthesize_local_handoff(
+    prefix_messages: &[&CanonicalMessage],
+    side_request: &HandoffSideRequest,
+    focus: Option<&str>,
+    protected_plan_paths: &[String],
+    max_summary_tokens: u64,
+) -> (String, serde_json::Value) {
+    let mut user_goals: Vec<String> = Vec::new();
+    let mut assistant_highlights: Vec<String> = Vec::new();
+    let mut tool_names: BTreeSet<String> = BTreeSet::new();
+    let mut completed_tools: usize = 0;
+    let mut non_completed_tools: usize = 0;
+
+    for msg in prefix_messages {
+        match msg.role {
+            MessageRole::User => {
+                let text = collect_message_text(msg);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() && user_goals.len() < 4 {
+                    user_goals.push(truncate_chars(trimmed, 160));
+                }
+            }
+            MessageRole::Assistant => {
+                let text = collect_message_text(msg);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    if assistant_highlights.len() >= 3 {
+                        assistant_highlights.remove(0);
+                    }
+                    assistant_highlights.push(truncate_chars(trimmed, 160));
+                }
+                for block in &msg.content {
+                    if let ContentBlock::ToolCall(spec) = block {
+                        tool_names.insert(spec.tool_name.clone());
+                    }
+                }
+            }
+            MessageRole::Tool => {
+                for block in &msg.content {
+                    if let ContentBlock::ToolResult(result) = block {
+                        tool_names.insert(result.tool_name.clone());
+                        match result.outcome {
+                            ToolOutcome::Completed { .. } => {
+                                completed_tools = completed_tools.saturating_add(1);
+                            }
+                            ToolOutcome::Failed { .. }
+                            | ToolOutcome::Denied { .. }
+                            | ToolOutcome::Cancelled { .. }
+                            | ToolOutcome::OutcomeUnknown { .. } => {
+                                non_completed_tools = non_completed_tools.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+            MessageRole::System | MessageRole::Developer => {}
+        }
+    }
+
+    let tool_list: Vec<String> = tool_names.into_iter().take(16).collect();
+    let mut markdown = String::new();
+    push_line(
+        &mut markdown,
+        format_args!(
+            "## Local Continuation Handoff (entries {}..={}, {} messages)",
+            side_request.compacted_span.start_entry,
+            side_request.compacted_span.end_entry,
+            prefix_messages.len()
+        ),
+    );
+    if let Some(trimmed_focus) = focus.map(str::trim).filter(|text| !text.is_empty()) {
+        push_line(
+            &mut markdown,
+            format_args!("- Focus: {}", truncate_chars(trimmed_focus, 160)),
+        );
+    }
+    if !user_goals.is_empty() {
+        markdown.push_str("- Goals:\n");
+        for goal in &user_goals {
+            push_line(&mut markdown, format_args!("  - {goal}"));
+        }
+    }
+    if !assistant_highlights.is_empty() {
+        markdown.push_str("- Findings:\n");
+        for highlight in &assistant_highlights {
+            push_line(&mut markdown, format_args!("  - {highlight}"));
+        }
+    }
+    if !tool_list.is_empty() {
+        push_line(
+            &mut markdown,
+            format_args!(
+                "- Tools ({completed_tools} ok, {non_completed_tools} other): {}",
+                tool_list.join(", ")
+            ),
+        );
+    }
+    if !protected_plan_paths.is_empty() {
+        push_line(
+            &mut markdown,
+            format_args!(
+                "- Protected plan references: {}",
+                protected_plan_paths.join(", ")
+            ),
+        );
+    }
+
+    if max_summary_tokens > 0 {
+        let max_bytes = usize::try_from(max_summary_tokens.saturating_mul(3))
+            .unwrap_or(usize::MAX)
+            .max(64);
+        if markdown.len() > max_bytes {
+            markdown = truncate_utf8_bytes(&markdown, max_bytes);
+        }
+    }
+
+    let summary_text = markdown.trim_end().to_owned();
+    let artifact = serde_json::json!({
+        "kind": "local_handoff_v1",
+        "mode": CompactionMode::LocalHandoff.as_str(),
+        "source_revision": side_request.source_revision,
+        "entry_span": {
+            "start": side_request.compacted_span.start_entry,
+            "end": side_request.compacted_span.end_entry,
+        },
+        "cache_prefix_fingerprint": side_request.cache_prefix_fingerprint.as_str(),
+        "dropped_entry_ids": side_request.prefix_entry_ids,
+        "retained_entry_ids": side_request.kept_tail_entry_ids,
+        "focus": focus.map(str::trim).filter(|text| !text.is_empty()),
+        "protected_plan_paths": protected_plan_paths,
+        "user_goals": user_goals,
+        "assistant_highlights": assistant_highlights,
+        "tools": {
+            "names": tool_list,
+            "completed": completed_tools,
+            "non_completed": non_completed_tools,
+        },
+    });
+
+    (summary_text, artifact)
+}
+
+fn collect_message_text(msg: &CanonicalMessage) -> String {
+    let mut joined = String::new();
+    for block in &msg.content {
+        if let ContentBlock::Text { text } = block {
+            if !text.trim().is_empty() {
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(text);
+            }
+        }
+    }
+    joined
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let head: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{head}...")
+    } else {
+        head
+    }
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    text.get(..end).unwrap_or_default().to_owned()
+}
+
+fn push_line(out: &mut String, args: fmt::Arguments<'_>) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "writing into a String is infallible"
+    )]
+    let _ = out.write_fmt(args);
+    out.push('\n');
 }

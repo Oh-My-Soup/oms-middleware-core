@@ -28,8 +28,9 @@ pub mod ttsr;
 
 pub use error::MiddlewareError;
 pub use handoff::{
-    CompactionEpochBoundary, DEFAULT_HANDOFF_PROMPT, HandoffCompaction, HandoffConfig,
-    HandoffSideRequest,
+    CompactionEpochBoundary, DEFAULT_HANDOFF_PROMPT, DEFAULT_LOCAL_HANDOFF_PROMPT,
+    HandoffCompaction, HandoffConfig, HandoffHookInput, HandoffHookOutcome, HandoffPlanRequest,
+    HandoffSideRequest, LocalHandoffResult,
 };
 pub use modes::{AgentMode, ModeGateMiddleware, PrewalkTransitionSignal};
 pub use plan_mode::{
@@ -44,10 +45,10 @@ pub use plan_mode::{
     autosave_relative_path, resolve_plan_title, sanitize_autosave_slug, strip_inline_markdown,
 };
 pub use shake::{
-    CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage,
-    estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
-    estimate_transcript_tokens, fits_hysteresis_budget, hysteresis_target_budget,
-    should_trigger_compaction,
+    CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeCompactionResult, ShakeConfig,
+    ShakeRequest, ShakeStage, estimate_block_tokens, estimate_message_cost,
+    estimate_message_tokens, estimate_transcript_tokens, fits_hysteresis_budget,
+    hysteresis_target_budget, should_trigger_compaction,
 };
 pub use snapcompact::{
     DEFAULT_BYTE_BUDGET, DEFAULT_FRAME_BYTES_ESTIMATE, DENSE_FRAME_BYTES_ESTIMATE,
