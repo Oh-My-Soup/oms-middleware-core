@@ -15,12 +15,22 @@ use std::{collections::BTreeMap, sync::RwLock};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    BlobRef, BranchId, CapabilitySpec, ContentDigest, ExecutionContextScope, MiddlewareProposal,
-    ModuleIdentity, PromptContribution, PromptRegion, SchedulingClass, SessionId, ToolDescriptor,
-    ToolInvocation, TrustClass,
+    ApprovalDecision, BlobRef, BranchId, CapabilitySpec, ContentDigest, ExecutionContextScope,
+    MiddlewareProposal, ModuleIdentity, PromptContribution, PromptRegion, SchedulingClass,
+    SessionId, ToolDescriptor, ToolInvocation, TrustClass,
 };
-use oms_sdk::{Middleware, SdkError};
+use oms_sdk::{Middleware, SdkError, TrustedApprovalChannel};
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    error::MiddlewareError,
+    plan_mode::{
+        ActivePlanSession, ApprovePlanOutcome, ApprovedPlanHandoff, EnterPlanModeOutcome,
+        EnterPlanModeRequest, ExitPlanModeOutcome, ModelSelectionSnapshot, PlanApprovalEpochs,
+        PlanCompactionProtection, PlanModeSettings, PlanModeState, PlanModelTransition,
+        PlanProposal, PlanReviewOutcome, ResolvedPlanModel, SubmitPlanProposalRequest,
+    },
+};
 
 /// Active agent execution mode enforced by [`ModeGateMiddleware`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,6 +62,8 @@ struct ModeGateState {
     prewalk_checklist_items: usize,
     prewalk_target_mode: AgentMode,
     tool_classes: BTreeMap<String, SchedulingClass>,
+    plan_settings: PlanModeSettings,
+    plan_state: PlanModeState,
 }
 
 /// Slot 5 [`Middleware`] enforcing [`AgentMode`] tool gating and `Prewalk` checklist transitions.
@@ -65,6 +77,15 @@ impl ModeGateMiddleware {
     /// Create a [`ModeGateMiddleware`] starting in `initial_mode` with standard well-known
     /// tool scheduling classifications pre-registered.
     pub fn new(initial_mode: AgentMode, module_identity: ModuleIdentity) -> Self {
+        Self::with_plan_settings(initial_mode, module_identity, PlanModeSettings::default())
+    }
+
+    /// Create a [`ModeGateMiddleware`] with explicit [`PlanModeSettings`].
+    pub fn with_plan_settings(
+        initial_mode: AgentMode,
+        module_identity: ModuleIdentity,
+        plan_settings: PlanModeSettings,
+    ) -> Self {
         let mut tool_classes = BTreeMap::new();
         // Common read-only tools.
         for read_tool in [
@@ -103,6 +124,8 @@ impl ModeGateMiddleware {
                 prewalk_checklist_items: 0,
                 prewalk_target_mode: AgentMode::Normal,
                 tool_classes,
+                plan_settings,
+                plan_state: PlanModeState::Inactive,
             }),
         }
     }
@@ -117,6 +140,9 @@ impl ModeGateMiddleware {
     }
 
     /// Transition explicitly to `new_mode`.
+    ///
+    /// Leaving [`AgentMode::Plan`] clears any unapproved `Planning`/`AwaitingReview` sandbox
+    /// state back to [`PlanModeState::Inactive`] while preserving an already-[`PlanModeState::Approved`] plan.
     #[expect(
         clippy::expect_used,
         reason = "the lock can only be poisoned by an earlier panic"
@@ -127,6 +153,305 @@ impl ModeGateMiddleware {
         if new_mode == AgentMode::Prewalk {
             guard.prewalk_checklist_items = 0;
         }
+        if new_mode != AgentMode::Plan
+            && matches!(
+                guard.plan_state,
+                PlanModeState::Planning(_) | PlanModeState::AwaitingReview(_)
+            )
+        {
+            guard.plan_state = PlanModeState::Inactive;
+        }
+    }
+
+    /// Return a snapshot of the configured [`PlanModeSettings`].
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn plan_settings(&self) -> PlanModeSettings {
+        self.state
+            .read()
+            .expect("mode gate lock not poisoned")
+            .plan_settings
+            .clone()
+    }
+
+    /// Replace the active [`PlanModeSettings`].
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn set_plan_settings(&self, settings: PlanModeSettings) {
+        let mut guard = self.state.write().expect("mode gate lock not poisoned");
+        guard.plan_settings = settings;
+    }
+
+    /// Return a snapshot of the current [`PlanModeState`].
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn plan_state(&self) -> PlanModeState {
+        self.state
+            .read()
+            .expect("mode gate lock not poisoned")
+            .plan_state
+            .clone()
+    }
+
+    /// Enter Plan Mode (`Inactive | Approved -> Planning`), switching [`AgentMode`] to
+    /// [`AgentMode::Plan`] and enabling the exact-file writable plan sandbox exception.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn enter_plan_mode(
+        &self,
+        mut request: EnterPlanModeRequest,
+    ) -> Result<EnterPlanModeOutcome, MiddlewareError> {
+        let mut guard = self.state.write().expect("mode gate lock not poisoned");
+        if request.previous_mode == AgentMode::Plan && guard.mode != AgentMode::Plan {
+            request.previous_mode = guard.mode;
+        }
+        let settings = guard.plan_settings.clone();
+        let outcome = guard.plan_state.enter_plan_mode(request, &settings)?;
+        guard.mode = AgentMode::Plan;
+        Ok(outcome)
+    }
+
+    /// Submit a drafted plan for R16 trusted review (`Planning -> AwaitingReview`).
+    ///
+    /// Freezes the active plan file (all writes denied) until a trusted reviewer approves or
+    /// rejects the proposal.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn submit_plan_proposal(
+        &self,
+        request: SubmitPlanProposalRequest,
+    ) -> Result<PlanProposal, MiddlewareError> {
+        let mut guard = self.state.write().expect("mode gate lock not poisoned");
+        guard.plan_state.submit_plan_proposal(request)
+    }
+
+    /// Approve the pending plan proposal from a verified R16 [`ApprovalDecision`]
+    /// (`AwaitingReview -> Approved`), restoring the pre-plan [`AgentMode`] and computing
+    /// model-restoration + optional autosave payloads.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn approve_plan(
+        &self,
+        decision: &ApprovalDecision,
+        live_epochs: PlanApprovalEpochs,
+        current_model: Option<&ModelSelectionSnapshot>,
+        is_streaming: bool,
+    ) -> Result<ApprovePlanOutcome, MiddlewareError> {
+        let mut guard = self.state.write().expect("mode gate lock not poisoned");
+        let settings = guard.plan_settings.clone();
+        let outcome = guard.plan_state.approve_plan(
+            decision,
+            live_epochs,
+            &settings,
+            current_model,
+            is_streaming,
+        )?;
+        guard.mode = outcome.restored_mode;
+        Ok(outcome)
+    }
+
+    /// Reject the pending plan proposal with reviewer feedback (`AwaitingReview -> Planning`),
+    /// re-enabling exact-file writes to the active plan sandbox for revisions.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn reject_plan_with_feedback(
+        &self,
+        feedback: impl Into<String>,
+    ) -> Result<ActivePlanSession, MiddlewareError> {
+        let mut guard = self.state.write().expect("mode gate lock not poisoned");
+        let session = guard.plan_state.reject_plan_with_feedback(feedback)?;
+        guard.mode = AgentMode::Plan;
+        Ok(session)
+    }
+
+    /// Apply a verified R16 [`ApprovalDecision`] to the pending proposal (`Approved` /
+    /// `RevisionRequested` / `Cancelled`) and update [`AgentMode`] atomically.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn apply_trusted_review_decision(
+        &self,
+        decision: &ApprovalDecision,
+        live_epochs: PlanApprovalEpochs,
+        current_model: Option<&ModelSelectionSnapshot>,
+        is_streaming: bool,
+    ) -> Result<PlanReviewOutcome, MiddlewareError> {
+        let mut guard = self.state.write().expect("mode gate lock not poisoned");
+        let settings = guard.plan_settings.clone();
+        let outcome = guard.plan_state.apply_trusted_review_decision(
+            decision,
+            live_epochs,
+            &settings,
+            current_model,
+            is_streaming,
+        )?;
+        match &outcome {
+            PlanReviewOutcome::Approved(approved) => guard.mode = approved.restored_mode,
+            PlanReviewOutcome::RevisionRequested(_) => guard.mode = AgentMode::Plan,
+            PlanReviewOutcome::Cancelled(exit) => guard.mode = exit.restored_mode,
+        }
+        Ok(outcome)
+    }
+
+    /// Request interactive user review strictly over an R16 [`TrustedApprovalChannel`].
+    ///
+    /// Releases the internal state lock before awaiting `channel.request_approval(...)` and
+    /// re-verifies that the pending `proposal_id` has not changed before committing the
+    /// transition (TOCTOU-free).
+    pub async fn review_plan_via_trusted_channel(
+        &self,
+        channel: &dyn TrustedApprovalChannel,
+        live_epochs: PlanApprovalEpochs,
+        current_model: Option<&ModelSelectionSnapshot>,
+        is_streaming: bool,
+    ) -> Result<PlanReviewOutcome, MiddlewareError> {
+        let (proposal_id, approval_request) = {
+            let guard = self.state.read().map_err(|_| {
+                MiddlewareError::InvalidConstraint("mode gate lock poisoned".into())
+            })?;
+            let PlanModeState::AwaitingReview(proposal) = &guard.plan_state else {
+                return Err(MiddlewareError::InvalidPlanTransition {
+                    from: guard.plan_state.state_name().to_owned(),
+                    action: "review_plan_via_trusted_channel".to_owned(),
+                    reason: "trusted review requires `awaiting_review` state".to_owned(),
+                });
+            };
+            (proposal.proposal_id.clone(), proposal.approval_request())
+        };
+
+        let decision = channel
+            .request_approval(approval_request)
+            .await
+            .map_err(|err| MiddlewareError::PlanApprovalRejected {
+                reason: format!("trusted approval channel error: {err}"),
+            })?;
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| MiddlewareError::InvalidConstraint("mode gate lock poisoned".into()))?;
+        match &guard.plan_state {
+            PlanModeState::AwaitingReview(pending) if pending.proposal_id == proposal_id => {}
+            other => {
+                return Err(MiddlewareError::PlanApprovalRejected {
+                    reason: format!(
+                        "pending plan proposal changed while awaiting trusted review (current state: `{}`)",
+                        other.state_name()
+                    ),
+                });
+            }
+        }
+        let settings = guard.plan_settings.clone();
+        let outcome = guard.plan_state.apply_trusted_review_decision(
+            &decision,
+            live_epochs,
+            &settings,
+            current_model,
+            is_streaming,
+        )?;
+        match &outcome {
+            PlanReviewOutcome::Approved(approved) => guard.mode = approved.restored_mode,
+            PlanReviewOutcome::RevisionRequested(_) => guard.mode = AgentMode::Plan,
+            PlanReviewOutcome::Cancelled(exit) => guard.mode = exit.restored_mode,
+        }
+        Ok(outcome)
+    }
+
+    /// Exit Plan Mode to [`PlanModeState::Inactive`], restoring the pre-plan [`AgentMode`]
+    /// and returning the deterministic exit [`PlanModelTransition`].
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn exit_plan_mode(
+        &self,
+        current_model: Option<&ModelSelectionSnapshot>,
+        is_streaming: bool,
+    ) -> ExitPlanModeOutcome {
+        let mut guard = self.state.write().expect("mode gate lock not poisoned");
+        let settings = guard.plan_settings.clone();
+        let outcome = guard
+            .plan_state
+            .exit_plan_mode(&settings, current_model, is_streaming);
+        if guard.mode == AgentMode::Plan {
+            guard.mode = outcome.restored_mode;
+        }
+        outcome
+    }
+
+    /// Reconcile the active model when the `plan` role is reassigned mid-planning.
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn reconcile_plan_model(
+        &self,
+        current_model: Option<&ModelSelectionSnapshot>,
+        resolved_plan_model: Option<&ResolvedPlanModel>,
+        is_streaming: bool,
+    ) -> PlanModelTransition {
+        let guard = self.state.read().expect("mode gate lock not poisoned");
+        guard.plan_state.reconcile_plan_model(
+            current_model,
+            resolved_plan_model,
+            &guard.plan_settings,
+            is_streaming,
+        )
+    }
+
+    /// Return canonical plan paths protected across compaction (`local://PLAN.md`,
+    /// `local://<slug>-plan.md`, and optional `.oms/plans/<slug>.md`).
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn protected_plan_paths(&self) -> Vec<String> {
+        self.state
+            .read()
+            .expect("mode gate lock not poisoned")
+            .plan_state
+            .protected_plan_paths()
+    }
+
+    /// Return [`PlanCompactionProtection`] metadata derived from the current [`PlanModeState`].
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn plan_compaction_protection(&self) -> PlanCompactionProtection {
+        self.state
+            .read()
+            .expect("mode gate lock not poisoned")
+            .plan_state
+            .compaction_protection()
+    }
+
+    /// Return an [`ApprovedPlanHandoff`] ONLY when the current state is [`PlanModeState::Approved`].
+    #[expect(
+        clippy::expect_used,
+        reason = "the lock can only be poisoned by an earlier panic"
+    )]
+    pub fn approved_plan_handoff(&self) -> Option<ApprovedPlanHandoff> {
+        self.state
+            .read()
+            .expect("mode gate lock not poisoned")
+            .plan_state
+            .approved_handoff()
     }
 
     /// Configure the suggested next mode once `Prewalk` sees a checklist (defaults to `Normal`).
@@ -302,7 +627,7 @@ impl Middleware for ModeGateMiddleware {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<MiddlewareProposal, SdkError> {
-        let (mode, class, signal) = {
+        let (mode, class, signal, plan_write_verdict) = {
             let guard = self
                 .state
                 .read()
@@ -316,21 +641,40 @@ impl Middleware for ModeGateMiddleware {
                 ready_to_transition: mode == AgentMode::Prewalk && checklist_present,
                 suggested_next_mode: guard.prewalk_target_mode,
             };
-            (mode, class, signal)
+            let plan_write_verdict = if mode == AgentMode::Plan && class == SchedulingClass::Write {
+                evaluate_plan_sandbox_write(&guard.plan_state, invocation)
+            } else {
+                PlanWriteVerdict::NotApplicable
+            };
+            (mode, class, signal, plan_write_verdict)
         };
 
         match mode {
             AgentMode::Plan => match class {
                 SchedulingClass::Read => Ok(MiddlewareProposal::AllowUnchanged),
-                SchedulingClass::Write | SchedulingClass::Exec => {
-                    Ok(MiddlewareProposal::DenyEffect {
+                SchedulingClass::Write => match plan_write_verdict {
+                    PlanWriteVerdict::AllowedExactPlanFile => {
+                        Ok(MiddlewareProposal::AllowUnchanged)
+                    }
+                    PlanWriteVerdict::Denied(reason) => Ok(MiddlewareProposal::DenyEffect {
+                        reason,
+                        hard_denial: true,
+                    }),
+                    PlanWriteVerdict::NotApplicable => Ok(MiddlewareProposal::DenyEffect {
                         reason: format!(
                             "Plan mode denies {:?} tool `{}` (only SchedulingClass::Read is permitted)",
                             class, invocation.tool_id
                         ),
                         hard_denial: true,
-                    })
-                }
+                    }),
+                },
+                SchedulingClass::Exec => Ok(MiddlewareProposal::DenyEffect {
+                    reason: format!(
+                        "Plan mode denies {:?} tool `{}` (only SchedulingClass::Read is permitted)",
+                        class, invocation.tool_id
+                    ),
+                    hard_denial: true,
+                }),
             },
             AgentMode::Prewalk => match class {
                 SchedulingClass::Read => Ok(MiddlewareProposal::AllowUnchanged),
@@ -363,11 +707,11 @@ impl Middleware for ModeGateMiddleware {
 
     async fn contribute_prompt(
         &self,
-        _session_id: SessionId,
-        _branch_id: BranchId,
+        session_id: SessionId,
+        branch_id: BranchId,
         scope: &ExecutionContextScope,
     ) -> Result<Vec<PromptContribution>, SdkError> {
-        let (mode, signal) = {
+        let (mode, signal, plan_state) = {
             let guard = self
                 .state
                 .read()
@@ -380,57 +724,141 @@ impl Middleware for ModeGateMiddleware {
                 ready_to_transition: mode == AgentMode::Prewalk && checklist_present,
                 suggested_next_mode: guard.prewalk_target_mode,
             };
-            (mode, signal)
+            (mode, signal, guard.plan_state.clone())
         };
 
-        let (id_suffix, text) = match mode {
-            AgentMode::Normal => return Ok(Vec::new()),
-            AgentMode::Plan => (
-                "plan",
-                "Active mode: PLAN. Only read-only exploration tools are permitted; write and exec tools are denied."
-                    .to_owned(),
-            ),
-            AgentMode::Goal => (
+        let mut contributions = Vec::new();
+
+        let mode_prompt = match mode {
+            AgentMode::Normal => None,
+            AgentMode::Plan => match &plan_state {
+                PlanModeState::Planning(active)
+                    if active.session_id == session_id && active.branch_id == branch_id =>
+                {
+                    let mut text = format!(
+                        "Active mode: PLAN. The workspace is strictly read-only. You may write ONLY to the active session plan file `{}`.",
+                        active.sandbox.local_url()
+                    );
+                    if let Some(feedback) = &active.latest_feedback {
+                        text.push_str(" Reviewer feedback to address: ");
+                        text.push_str(feedback);
+                    }
+                    Some(("plan-sandbox", text))
+                }
+                PlanModeState::AwaitingReview(proposal)
+                    if proposal.session_id == session_id && proposal.branch_id == branch_id =>
+                {
+                    Some((
+                        "plan-awaiting-review",
+                        format!(
+                            "Active mode: PLAN (awaiting review). Plan `{}` ({}) is frozen awaiting trusted user approval; all writes and exec tools are denied.",
+                            proposal.title,
+                            proposal.sandbox.local_url()
+                        ),
+                    ))
+                }
+                _ => Some((
+                    "plan",
+                    "Active mode: PLAN. Only read-only exploration tools are permitted; write and exec tools are denied."
+                        .to_owned(),
+                )),
+            },
+            AgentMode::Goal => Some((
                 "goal",
                 "Active mode: GOAL. Execute autonomously until the user's goal and verification criteria are fully satisfied."
                     .to_owned(),
-            ),
+            )),
             AgentMode::Prewalk => {
                 if signal.ready_to_transition {
-                    (
+                    Some((
                         "prewalk-ready",
                         format!(
                             "Active mode: PREWALK (checklist ready: {} items; ready to transition to {:?}).",
                             signal.checklist_item_count, signal.suggested_next_mode
                         ),
-                    )
+                    ))
                 } else {
-                    (
+                    Some((
                         "prewalk",
                         "Active mode: PREWALK. Explore read-only and create a plan checklist before mutating state."
                             .to_owned(),
-                    )
+                    ))
                 }
             }
         };
 
-        let digest = ContentDigest::sha256_of(text.as_bytes());
-        #[expect(
-            clippy::string_slice,
-            reason = "a SHA-256 hex digest is 64 ASCII bytes"
-        )]
-        let blob = BlobRef::new(format!("blob:mode:{id_suffix}:{}", &digest.as_hex()[..16]))?;
+        if let Some((id_suffix, text)) = mode_prompt {
+            let digest = ContentDigest::sha256_of(text.as_bytes());
+            #[expect(
+                clippy::string_slice,
+                reason = "a SHA-256 hex digest is 64 ASCII bytes"
+            )]
+            let blob = BlobRef::new(format!("blob:mode:{id_suffix}:{}", &digest.as_hex()[..16]))?;
 
-        Ok(vec![PromptContribution {
-            module_identity: self.module_identity.clone(),
-            contribution_id: format!("mode-gate-{id_suffix}"),
-            placement: PromptRegion::SystemInstructions,
-            trust_class: TrustClass::TrustedStatic,
-            priority: 100,
-            scope: scope.clone(),
-            content_ref: blob,
-            estimated_cost: (text.len() as u64).div_ceil(4).saturating_add(4),
-            provenance: format!("mode_gate:{id_suffix}"),
-        }])
+            contributions.push(PromptContribution {
+                module_identity: self.module_identity.clone(),
+                contribution_id: format!("mode-gate-{id_suffix}"),
+                placement: PromptRegion::SystemInstructions,
+                trust_class: TrustClass::TrustedStatic,
+                priority: 100,
+                scope: scope.clone(),
+                content_ref: blob,
+                estimated_cost: (text.len() as u64).div_ceil(4).saturating_add(4),
+                provenance: format!("mode_gate:{id_suffix}"),
+            });
+        }
+
+        if matches!(mode, AgentMode::Normal | AgentMode::Goal) {
+            if let PlanModeState::Approved(approved) = &plan_state {
+                if approved.session_id == session_id && approved.branch_id == branch_id {
+                    let handoff = approved.to_handoff();
+                    contributions.push(handoff.to_prompt_contribution(
+                        self.module_identity.clone(),
+                        scope.clone(),
+                        PromptRegion::SystemInstructions,
+                        95,
+                    ));
+                }
+            }
+        }
+
+        Ok(contributions)
+    }
+}
+
+enum PlanWriteVerdict {
+    NotApplicable,
+    AllowedExactPlanFile,
+    Denied(String),
+}
+
+fn evaluate_plan_sandbox_write(
+    plan_state: &PlanModeState,
+    invocation: &ToolInvocation,
+) -> PlanWriteVerdict {
+    match plan_state {
+        PlanModeState::Inactive | PlanModeState::Approved(_) => PlanWriteVerdict::NotApplicable,
+        PlanModeState::AwaitingReview(proposal) => PlanWriteVerdict::Denied(format!(
+            "Plan mode denies Write tool `{}` while plan `{}` is frozen awaiting trusted review",
+            invocation.tool_id,
+            proposal.sandbox.local_url()
+        )),
+        PlanModeState::Planning(active) => {
+            if invocation.session_id != active.session_id
+                || invocation.branch_id != active.branch_id
+            {
+                return PlanWriteVerdict::Denied(format!(
+                    "Plan mode denies Write tool `{}`: invocation session/branch does not match active plan sandbox",
+                    invocation.tool_id
+                ));
+            }
+            match active.sandbox.permits_write_invocation(invocation) {
+                Ok(_) => PlanWriteVerdict::AllowedExactPlanFile,
+                Err(err) => PlanWriteVerdict::Denied(format!(
+                    "Plan mode workspace is read-only; denied Write tool `{}`: {err}",
+                    invocation.tool_id
+                )),
+            }
+        }
     }
 }

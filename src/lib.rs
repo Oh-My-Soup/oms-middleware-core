@@ -11,12 +11,17 @@
 //! 4. [`TtsrRuleEngine`] (`ttsr`): bounded, deterministic regex rule triggers emitting immutable
 //!    [`oms_contracts::MiddlewareProposal`]s and [`oms_contracts::PromptContribution`]s.
 //! 5. [`ModeGateMiddleware`] (`modes`): `AgentMode::{Normal, Plan, Goal, Prewalk}` tool gate.
+//! 6. [`PlanModeState`] (`plan_mode`): full typed Plan Mode lifecycle (`Inactive`, `Planning`,
+//!    `AwaitingReview`, `Approved`), exact-file `local://<slug>-plan.md` sandbox confinement, R16
+//!    trusted approval channel verification, `.oms/plans/<slug>.md` autosave payloads, compaction
+//!    protection metadata, [`ApprovedPlanHandoff`], and deterministic [`PlanModelTransition`].
 
 #![forbid(unsafe_code)]
 
 pub mod error;
 pub mod handoff;
 pub mod modes;
+pub mod plan_mode;
 pub mod shake;
 pub mod snapcompact;
 pub mod ttsr;
@@ -27,6 +32,17 @@ pub use handoff::{
     HandoffSideRequest,
 };
 pub use modes::{AgentMode, ModeGateMiddleware, PrewalkTransitionSignal};
+pub use plan_mode::{
+    ActivePlanSession, ApprovePlanOutcome, ApprovedPlan, ApprovedPlanHandoff,
+    DEFAULT_PLAN_AUTOSAVE_DIR, DEFAULT_PLAN_SANDBOX_ROOT_HANDLE, EnterPlanModeOutcome,
+    EnterPlanModeRequest, ExitPlanModeOutcome, LOCAL_PLAN_ALIAS_URL, LOCAL_PLAN_SCHEME,
+    MAX_AUTOSAVE_CANDIDATES, MAX_PLAN_CONTENT_BYTES, MAX_PLAN_FEEDBACK_BYTES, MAX_PLAN_REVISIONS,
+    MAX_PLAN_SLUG_LEN, MAX_PLAN_TITLE_LEN, ModelSelectionSnapshot, PLAN_APPROVAL_TOOL_ID,
+    PlanApprovalEpochs, PlanAutosavePayload, PlanCompactionProtection, PlanHeading,
+    PlanModeSettings, PlanModeState, PlanModelTransition, PlanProposal, PlanReviewOutcome,
+    PlanSandbox, PlanSlug, ResolvedPlanModel, SubmitPlanProposalRequest, autosave_candidate_path,
+    autosave_relative_path, resolve_plan_title, sanitize_autosave_slug, strip_inline_markdown,
+};
 pub use shake::{
     CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage,
     estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
