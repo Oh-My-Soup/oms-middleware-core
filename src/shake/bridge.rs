@@ -12,7 +12,7 @@ use crate::{
     plan_mode::PlanCompactionProtection,
     shake::{
         CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeRequest,
-        estimate_transcript_tokens,
+        estimate_message_cost, estimate_transcript_tokens,
     },
 };
 
@@ -103,14 +103,37 @@ impl ShakeCompaction {
             ));
         }
 
-        let before_tokens = estimate_transcript_tokens(messages);
+        let mut planned_before_tokens: u64 = 0;
+        let mut actual_before_tokens: u64 = 0;
+        for msg in messages {
+            let actual = estimate_message_cost(msg);
+            let planned = req
+                .entry_costs
+                .get(&msg.entry_id)
+                .copied()
+                .unwrap_or(actual);
+            planned_before_tokens =
+                planned_before_tokens.checked_add(planned).ok_or_else(|| {
+                    MiddlewareError::InvalidConstraint(
+                        "total transcript token cost overflows u64".to_owned(),
+                    )
+                })?;
+            actual_before_tokens = actual_before_tokens.checked_add(actual).ok_or_else(|| {
+                MiddlewareError::InvalidConstraint(
+                    "actual transcript token cost overflows u64".to_owned(),
+                )
+            })?;
+        }
+
+        let before_tokens = planned_before_tokens.max(actual_before_tokens);
         if !Self::should_compact(before_tokens, req.context_limit) {
             return Ok(None);
         }
 
         let overlay = self.plan_for_mode(mode, messages, req, plan_protection)?;
         let projected_messages = overlay.apply(messages);
-        let after_tokens = estimate_transcript_tokens(&projected_messages);
+        let actual_after_tokens = estimate_transcript_tokens(&projected_messages);
+        let after_tokens = overlay.retained_cost.max(actual_after_tokens);
 
         let dropped_entry_ids: Vec<u64> = overlay
             .entry_actions

@@ -653,9 +653,14 @@ impl Middleware for ModeGateMiddleware {
             AgentMode::Plan => match class {
                 SchedulingClass::Read => Ok(MiddlewareProposal::AllowUnchanged),
                 SchedulingClass::Write => match plan_write_verdict {
-                    PlanWriteVerdict::AllowedExactPlanFile => {
-                        Ok(MiddlewareProposal::AllowUnchanged)
-                    }
+                    PlanWriteVerdict::AllowedUnchanged => Ok(MiddlewareProposal::AllowUnchanged),
+                    PlanWriteVerdict::RewriteArguments {
+                        new_arguments_json,
+                        reason,
+                    } => Ok(MiddlewareProposal::RewriteToolArguments {
+                        new_arguments_json,
+                        reason,
+                    }),
                     PlanWriteVerdict::Denied(reason) => Ok(MiddlewareProposal::DenyEffect {
                         reason,
                         hard_denial: true,
@@ -828,7 +833,11 @@ impl Middleware for ModeGateMiddleware {
 
 enum PlanWriteVerdict {
     NotApplicable,
-    AllowedExactPlanFile,
+    AllowedUnchanged,
+    RewriteArguments {
+        new_arguments_json: serde_json::Value,
+        reason: String,
+    },
     Denied(String),
 }
 
@@ -853,7 +862,25 @@ fn evaluate_plan_sandbox_write(
                 ));
             }
             match active.sandbox.permits_write_invocation(invocation) {
-                Ok(_) => PlanWriteVerdict::AllowedExactPlanFile,
+                Ok(canonical_target) => {
+                    match crate::plan_mode::PlanSandbox::canonicalize_write_arguments(
+                        invocation,
+                        &canonical_target,
+                    ) {
+                        Ok(Some(new_arguments_json)) => PlanWriteVerdict::RewriteArguments {
+                            new_arguments_json,
+                            reason: format!(
+                                "canonicalized plan sandbox target to `{}`",
+                                canonical_target.display()
+                            ),
+                        },
+                        Ok(None) => PlanWriteVerdict::AllowedUnchanged,
+                        Err(err) => PlanWriteVerdict::Denied(format!(
+                            "Plan mode workspace is read-only; denied Write tool `{}`: {err}",
+                            invocation.tool_id
+                        )),
+                    }
+                }
                 Err(err) => PlanWriteVerdict::Denied(format!(
                     "Plan mode workspace is read-only; denied Write tool `{}`: {err}",
                     invocation.tool_id

@@ -250,6 +250,15 @@ impl HandoffCompaction {
 
     /// Emit an immutable [`CompactionEpochBoundary`] directly from a [`HandoffHookInput`]
     /// (for wiring `oms-runtime::HandoffCompactionHook` commits to `PromptRegion::CompactionEpoch`).
+    ///
+    /// Fails closed (`CS-34`) unless:
+    /// - `Self::supports_mode(input.mode)` is `true` (`Handoff` or `LocalHandoff`, never `Shake`/`Soft`);
+    /// - `input.context_limit_tokens > 0`;
+    /// - `input.summary_text` is non-blank;
+    /// - `input.dropped_entry_ids` is non-empty and strictly ascending (preventing inverted spans);
+    /// - `input.retained_entry_ids` is strictly ascending and every retained entry strictly follows
+    ///   the compacted prefix (`first_retained > end_entry`), preventing bogus spans covering
+    ///   retained entries in between.
     pub fn emit_epoch_boundary_for_hook(
         &self,
         input: &HandoffHookInput,
@@ -257,15 +266,60 @@ impl HandoffCompaction {
         source_revision: u64,
         config: &HandoffConfig,
     ) -> Result<CompactionEpochBoundary, MiddlewareError> {
+        if !Self::supports_mode(input.mode) {
+            return Err(MiddlewareError::InvalidConstraint(format!(
+                "HandoffCompaction::emit_epoch_boundary_for_hook only supports Handoff or LocalHandoff modes, got `{}`",
+                input.mode
+            )));
+        }
+        if input.context_limit_tokens == 0 {
+            return Err(MiddlewareError::InvalidConstraint(
+                "handoff hook context_limit_tokens must be > 0".to_owned(),
+            ));
+        }
+        if input.summary_text.trim().is_empty() {
+            return Err(MiddlewareError::InvalidConstraint(
+                "handoff summary text must not be empty".to_owned(),
+            ));
+        }
         if input.dropped_entry_ids.is_empty() {
             return Err(MiddlewareError::EmptyHistory);
         }
+        for window in input.dropped_entry_ids.windows(2) {
+            if let [prev, next] = window {
+                if prev >= next {
+                    return Err(MiddlewareError::InvalidConstraint(
+                        "handoff hook dropped_entry_ids must be strictly ascending without duplicates"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+        for window in input.retained_entry_ids.windows(2) {
+            if let [prev, next] = window {
+                if prev >= next {
+                    return Err(MiddlewareError::InvalidConstraint(
+                        "handoff hook retained_entry_ids must be strictly ascending without duplicates"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+
         let (Some(&start_entry), Some(&end_entry)) = (
             input.dropped_entry_ids.first(),
             input.dropped_entry_ids.last(),
         ) else {
             return Err(MiddlewareError::EmptyHistory);
         };
+        if let Some(&first_retained) = input.retained_entry_ids.first() {
+            if first_retained <= end_entry {
+                return Err(MiddlewareError::InvalidConstraint(format!(
+                    "handoff hook dropped_entry_ids (ending at {end_entry}) must strictly precede retained_entry_ids (starting at {first_retained})"
+                )));
+            }
+        }
+
         let summary_digest = ContentDigest::sha256_of(input.summary_text.as_bytes());
         let cache_prefix_fingerprint =
             PromptPrefixFingerprint::new(format!("prefix:{}", summary_digest.as_hex()))

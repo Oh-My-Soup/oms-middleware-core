@@ -10,12 +10,12 @@
 //!   `.oms/plans/<slug>.md` autosave payload, compaction protection metadata, and
 //!   [`ApprovedPlanHandoff`] for execution turns and subagents.
 
-pub mod autosave;
-pub mod handoff;
-pub mod model_transition;
-pub mod protection;
-pub mod sandbox;
-pub mod slug;
+mod autosave;
+mod handoff;
+mod model_transition;
+mod protection;
+mod sandbox;
+mod slug;
 
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
@@ -25,6 +25,7 @@ use oms_contracts::{
 };
 use serde::{Deserialize, Serialize};
 
+use self::handoff::ApprovedPlanHandoffParts;
 pub use self::{
     autosave::{
         DEFAULT_PLAN_AUTOSAVE_DIR, MAX_AUTOSAVE_CANDIDATES, PlanAutosavePayload,
@@ -206,7 +207,7 @@ impl ApprovedPlan {
             .map(|payload| payload.relative_path.clone());
         let protection =
             PlanCompactionProtection::from_sandbox(&self.sandbox, autosave_path.as_ref());
-        ApprovedPlanHandoff {
+        ApprovedPlanHandoff::from_approved(ApprovedPlanHandoffParts {
             proposal_id: self.proposal_id.clone(),
             session_id: self.session_id,
             branch_id: self.branch_id,
@@ -218,7 +219,7 @@ impl ApprovedPlan {
             autosave_path,
             protected_plan_paths: protection.protected_plan_paths,
             approved_at_unix_ms: self.approved_at_unix_ms,
-        }
+        })
     }
 }
 
@@ -330,8 +331,9 @@ impl PlanModeState {
         }
 
         let restored_mode = match request.previous_mode {
-            AgentMode::Plan => AgentMode::Normal,
-            other => other,
+            AgentMode::Plan | AgentMode::Normal => AgentMode::Normal,
+            AgentMode::Goal => AgentMode::Goal,
+            AgentMode::Prewalk => AgentMode::Prewalk,
         };
 
         let model_transition = PlanModelTransition::calculate_enter(
@@ -491,16 +493,27 @@ impl PlanModeState {
                 scope,
                 decided_at_unix_ms,
             } => {
-                if let ExecutionContextScope::Session {
-                    session_id,
-                    branch_id,
-                } = scope
-                {
-                    if *session_id != proposal.session_id || *branch_id != proposal.branch_id {
+                match scope {
+                    ExecutionContextScope::Session {
+                        session_id,
+                        branch_id,
+                    } => {
+                        if *session_id != proposal.session_id || *branch_id != proposal.branch_id {
+                            return Err(MiddlewareError::PlanApprovalRejected {
+                                reason:
+                                    "ApprovedForScope session/branch does not match pending proposal"
+                                        .to_owned(),
+                            });
+                        }
+                    }
+                    ExecutionContextScope::UserGlobal
+                    | ExecutionContextScope::Profile { .. }
+                    | ExecutionContextScope::Project { .. } => {
                         return Err(MiddlewareError::PlanApprovalRejected {
-                            reason:
-                                "ApprovedForScope session/branch does not match pending proposal"
-                                    .to_owned(),
+                            reason: format!(
+                                "ApprovedForScope for plan approval requires an exact Session scope, got `{}`",
+                                scope.scope_key()
+                            ),
                         });
                     }
                 }
@@ -550,7 +563,7 @@ impl PlanModeState {
         };
 
         let handoff = approved_plan.to_handoff();
-        let protected_plan_paths = handoff.protected_plan_paths.clone();
+        let protected_plan_paths = handoff.protected_plan_paths().to_vec();
         let restored_mode = approved_plan.restored_mode;
 
         *self = Self::Approved(approved_plan.clone());

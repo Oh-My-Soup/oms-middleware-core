@@ -22,31 +22,117 @@ pub struct PlanHeading {
 
 /// Immutable handoff payload passing an R16-approved plan into execution turns and subagents.
 ///
-/// Only constructible from [`crate::ApprovedPlan`], preventing unapproved draft plans from ever
-/// leaking into execution or subagent contexts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Only constructible from [`crate::ApprovedPlan`] (all fields are private and deserialization is
+/// intentionally unimplemented), preventing unapproved draft plans from ever leaking into
+/// execution or subagent contexts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApprovedPlanHandoff {
-    pub proposal_id: String,
-    pub session_id: SessionId,
-    pub branch_id: BranchId,
-    pub slug: PlanSlug,
-    pub title: String,
+    proposal_id: String,
+    session_id: SessionId,
+    branch_id: BranchId,
+    slug: PlanSlug,
+    title: String,
     /// Canonical `local://<slug>-plan.md` reference URL.
-    pub plan_url: String,
+    plan_url: String,
     /// Full approved plan Markdown content.
-    pub content: String,
+    content: String,
     /// SHA-256 digest of `content` matching the R16 approval binding.
-    pub content_digest: ContentDigest,
+    content_digest: ContentDigest,
     /// Optional workspace-relative autosave target (`.oms/plans/<slug>.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub autosave_path: Option<RelativeResourcePath>,
+    autosave_path: Option<RelativeResourcePath>,
     /// Protected plan paths to preserve across subsequent compactions.
-    pub protected_plan_paths: Vec<String>,
+    protected_plan_paths: Vec<String>,
     /// Approval timestamp in Unix milliseconds.
-    pub approved_at_unix_ms: u64,
+    approved_at_unix_ms: u64,
+}
+
+pub(super) struct ApprovedPlanHandoffParts {
+    pub(super) proposal_id: String,
+    pub(super) session_id: SessionId,
+    pub(super) branch_id: BranchId,
+    pub(super) slug: PlanSlug,
+    pub(super) title: String,
+    pub(super) plan_url: String,
+    pub(super) content: String,
+    pub(super) content_digest: ContentDigest,
+    pub(super) autosave_path: Option<RelativeResourcePath>,
+    pub(super) protected_plan_paths: Vec<String>,
+    pub(super) approved_at_unix_ms: u64,
 }
 
 impl ApprovedPlanHandoff {
+    pub(super) fn from_approved(parts: ApprovedPlanHandoffParts) -> Self {
+        Self {
+            proposal_id: parts.proposal_id,
+            session_id: parts.session_id,
+            branch_id: parts.branch_id,
+            slug: parts.slug,
+            title: parts.title,
+            plan_url: parts.plan_url,
+            content: parts.content,
+            content_digest: parts.content_digest,
+            autosave_path: parts.autosave_path,
+            protected_plan_paths: parts.protected_plan_paths,
+            approved_at_unix_ms: parts.approved_at_unix_ms,
+        }
+    }
+
+    /// Proposal identifier of the approved plan.
+    pub fn proposal_id(&self) -> &str {
+        &self.proposal_id
+    }
+
+    /// Session identifier bound to the approved plan.
+    pub const fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    /// Branch identifier bound to the approved plan.
+    pub const fn branch_id(&self) -> BranchId {
+        self.branch_id
+    }
+
+    /// Validated [`PlanSlug`] of the approved plan.
+    pub const fn slug(&self) -> &PlanSlug {
+        &self.slug
+    }
+
+    /// Human-readable title of the approved plan.
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Canonical `local://<slug>-plan.md` reference URL.
+    pub fn plan_url(&self) -> &str {
+        &self.plan_url
+    }
+
+    /// Full approved plan Markdown content.
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    /// SHA-256 digest of `content` matching the R16 approval binding.
+    pub const fn content_digest(&self) -> &ContentDigest {
+        &self.content_digest
+    }
+
+    /// Optional workspace-relative autosave target (`.oms/plans/<slug>.md`).
+    pub const fn autosave_path(&self) -> Option<&RelativeResourcePath> {
+        self.autosave_path.as_ref()
+    }
+
+    /// Protected plan paths to preserve across subsequent compactions.
+    pub fn protected_plan_paths(&self) -> &[String] {
+        &self.protected_plan_paths
+    }
+
+    /// Approval timestamp in Unix milliseconds.
+    pub const fn approved_at_unix_ms(&self) -> u64 {
+        self.approved_at_unix_ms
+    }
+
     /// Render a deterministic Markdown execution handoff block for the main execution turn.
     pub fn render_execution_prompt(&self) -> String {
         let mut out = String::new();

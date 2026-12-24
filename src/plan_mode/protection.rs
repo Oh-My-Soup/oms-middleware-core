@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 
 use oms_contracts::{
-    CanonicalMessage, ContentBlock, ProjectionConstraints, RelativeResourcePath, ResourceHandleId,
-    SpanRange, ToolOutcome,
+    CanonicalMessage, ContentBlock, LogicalCallId, ProjectionConstraints, RelativeResourcePath,
+    ResourceHandleId, SpanRange, ToolOutcome,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,14 @@ use crate::plan_mode::{
 
 /// Read tool names whose transcript entries are inspected for plan-file compaction protection.
 const PLAN_READ_TOOL_NAMES: &[&str] = &["read_file", "read"];
+
+/// Argument keys inspected on read `ToolCall` blocks for protected plan references.
+const READ_CALL_TARGET_KEYS: &[&str] = &["uri", "path", "file_path", "plan_path"];
+
+/// Detail keys inspected on read `ToolResult` blocks (`oms-tool-files` stores canonical internal
+/// URIs under `details_json["uri"]` and filesystem/display paths under `details_json["path"]` /
+/// `details_json["resolved_path"]`).
+const READ_RESULT_TARGET_KEYS: &[&str] = &["uri", "path", "file_path", "resolved_path"];
 
 /// Compaction protection metadata describing active plan file paths that must be preserved
 /// across compaction boundaries (`ShakeCompaction` and `HandoffCompaction`).
@@ -146,11 +154,18 @@ impl PlanCompactionProtection {
 
     /// Scan `messages` and return single-entry [`SpanRange`] spans for every message that reads
     /// a protected plan file so compaction preserves the plan content intact.
+    ///
+    /// Matches both `ToolCall` arguments (`uri`, `path`, `file_path`, `plan_path` with optional
+    /// `root_handle`) and `ToolResult` `details_json` (`uri`, `path`, `file_path`,
+    /// `resolved_path`), and propagates protection bidirectionally across paired `(ToolCall,
+    /// ToolResult)` entries sharing a [`LogicalCallId`] so `oms-tool-files` `ToolResult` entries
+    /// (which omit `root_handle` in `details_json`) are always preserved alongside their call.
     pub fn protected_spans_for_messages(&self, messages: &[CanonicalMessage]) -> Vec<SpanRange> {
         if self.protected_plan_paths.is_empty() {
             return Vec::new();
         }
         let mut protected_entry_ids: BTreeSet<u64> = BTreeSet::new();
+        let mut protected_call_ids: BTreeSet<LogicalCallId> = BTreeSet::new();
 
         for msg in messages {
             for block in &msg.content {
@@ -160,15 +175,17 @@ impl PlanCompactionProtection {
                             .arguments_json
                             .get("root_handle")
                             .and_then(serde_json::Value::as_str);
-                        let path = spec
-                            .arguments_json
-                            .get("path")
-                            .or_else(|| spec.arguments_json.get("file_path"))
-                            .and_then(serde_json::Value::as_str);
-                        if let Some(path_str) = path {
-                            if self.matches_tool_read(&spec.tool_name, root_handle, path_str) {
-                                protected_entry_ids.insert(msg.entry_id);
-                            }
+                        let matched = READ_CALL_TARGET_KEYS.iter().any(|key| {
+                            spec.arguments_json
+                                .get(*key)
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|candidate| {
+                                    self.matches_tool_read(&spec.tool_name, root_handle, candidate)
+                                })
+                        });
+                        if matched {
+                            protected_entry_ids.insert(msg.entry_id);
+                            protected_call_ids.insert(spec.logical_call_id);
                         }
                     }
                     ContentBlock::ToolResult(result) => {
@@ -177,20 +194,56 @@ impl PlanCompactionProtection {
                                 .details_json
                                 .get("root_handle")
                                 .and_then(serde_json::Value::as_str);
-                            let path = output
-                                .details_json
-                                .get("path")
-                                .or_else(|| output.details_json.get("file_path"))
-                                .and_then(serde_json::Value::as_str);
-                            if let Some(path_str) = path {
-                                if self.matches_tool_read(&result.tool_name, root_handle, path_str)
-                                {
-                                    protected_entry_ids.insert(msg.entry_id);
-                                }
+                            let matched = READ_RESULT_TARGET_KEYS.iter().any(|key| {
+                                output
+                                    .details_json
+                                    .get(*key)
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|candidate| {
+                                        self.matches_tool_read(
+                                            &result.tool_name,
+                                            root_handle,
+                                            candidate,
+                                        )
+                                    })
+                            });
+                            if matched {
+                                protected_entry_ids.insert(msg.entry_id);
+                                protected_call_ids.insert(result.logical_call_id);
                             }
                         }
                     }
-                    _ => {}
+                    ContentBlock::Text { .. }
+                    | ContentBlock::Reasoning { .. }
+                    | ContentBlock::ImageRef { .. }
+                    | ContentBlock::ArtifactRef { .. }
+                    | ContentBlock::Redacted { .. } => {}
+                }
+            }
+        }
+
+        if !protected_call_ids.is_empty() {
+            for msg in messages {
+                for block in &msg.content {
+                    match block {
+                        ContentBlock::ToolCall(spec)
+                            if protected_call_ids.contains(&spec.logical_call_id) =>
+                        {
+                            protected_entry_ids.insert(msg.entry_id);
+                        }
+                        ContentBlock::ToolResult(result)
+                            if protected_call_ids.contains(&result.logical_call_id) =>
+                        {
+                            protected_entry_ids.insert(msg.entry_id);
+                        }
+                        ContentBlock::ToolCall(_)
+                        | ContentBlock::ToolResult(_)
+                        | ContentBlock::Text { .. }
+                        | ContentBlock::Reasoning { .. }
+                        | ContentBlock::ImageRef { .. }
+                        | ContentBlock::ArtifactRef { .. }
+                        | ContentBlock::Redacted { .. } => {}
+                    }
                 }
             }
         }
@@ -220,12 +273,16 @@ impl PlanCompactionProtection {
 }
 
 fn normalize_plan_url_for_matching(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix(LOCAL_PLAN_SCHEME) {
-        return format!("{LOCAL_PLAN_SCHEME}{rest}");
+    if let Some((prefix, rest)) = raw.split_once("://") {
+        if prefix.eq_ignore_ascii_case("local") {
+            return format!("{LOCAL_PLAN_SCHEME}{rest}");
+        }
     }
-    if let Some(rest) = raw.strip_prefix("local:/") {
-        let stripped = rest.trim_start_matches('/');
-        return format!("{LOCAL_PLAN_SCHEME}{stripped}");
+    if let Some((prefix, rest)) = raw.split_once(":/") {
+        if prefix.eq_ignore_ascii_case("local") {
+            let stripped = rest.trim_start_matches('/');
+            return format!("{LOCAL_PLAN_SCHEME}{stripped}");
+        }
     }
     normalize_path_separators(raw)
 }

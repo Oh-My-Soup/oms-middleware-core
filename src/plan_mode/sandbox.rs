@@ -4,16 +4,31 @@
 //! Guarantees that while in Plan Mode (`PlanModeState::Planning`), the workspace root remains
 //! strictly read-only while permitting non-destructive writes **only** to the exact active
 //! session plan file inside `session_plan_dir`. Sibling files, subdirectories, traversal paths,
-//! symlinks, renames, deletes, and workspace paths all fail closed.
+//! ancestor/leaf symlinks, renames, deletes, multi-target arguments, and workspace paths all fail
+//! closed.
+
+mod disk;
+mod write_policy;
 
 use std::{
     ffi::OsStr,
     path::{Component, Path, PathBuf},
 };
 
-use oms_contracts::{CapabilitySpec, RelativeResourcePath, ResourceHandleId, ToolInvocation};
+use oms_contracts::{RelativeResourcePath, ResourceHandleId, ToolInvocation};
 use serde::{Deserialize, Serialize};
 
+use self::{
+    disk::{
+        canonicalize_dir, ensure_distinct_from_workspace, has_dot_or_parent_segment,
+        open_dir_rejecting_ancestor_symlinks, validate_session_plan_dir, validate_workspace_root,
+        verify_plan_file_not_symlink_under_dir,
+    },
+    write_policy::{
+        PATH_ARG_KEYS, extract_hashline_patch_targets, is_destructive_tool_id,
+        validate_write_arguments, verify_granted_capabilities,
+    },
+};
 use crate::{
     error::MiddlewareError,
     plan_mode::slug::{LOCAL_PLAN_SCHEME, PlanSlug},
@@ -24,28 +39,6 @@ use crate::{
 /// Always distinct from `"workspace"` so workspace writes can never be conflated with the
 /// session plan sandbox.
 pub const DEFAULT_PLAN_SANDBOX_ROOT_HANDLE: &str = "plan-sandbox";
-
-/// Destructive tool name prefixes denied even when targeting the active plan file.
-const DESTRUCTIVE_TOOL_PREFIXES: &[&str] = &[
-    "delete", "remove", "rm", "rename", "move", "mv", "unlink", "truncate",
-];
-
-/// Argument keys that indicate a rename, move, or delete operation.
-const FORBIDDEN_WRITE_ARG_KEYS: &[&str] = &[
-    "move",
-    "mv",
-    "destination",
-    "dest",
-    "to",
-    "new_path",
-    "target",
-    "rename_to",
-    "delete",
-    "remove",
-];
-
-/// Standard JSON argument keys carrying a filesystem target path.
-const PATH_ARG_KEYS: &[&str] = &["path", "file_path", "target_path", "plan_path"];
 
 /// Confined session-local plan file location (`local://<slug>-plan.md`).
 ///
@@ -102,7 +95,8 @@ impl PlanSandbox {
     }
 
     /// Construct a [`PlanSandbox`] while additionally enforcing that `session_plan_dir` is
-    /// distinct from `workspace_root` (and not an ancestor of `workspace_root`).
+    /// strictly disjoint from `workspace_root` (neither equal to, enclosing, nor located inside
+    /// `workspace_root`, including through symlinks or cross-platform path aliases).
     pub fn new_confined_against_workspace(
         session_plan_dir: impl Into<PathBuf>,
         workspace_root: &Path,
@@ -110,19 +104,10 @@ impl PlanSandbox {
         sandbox_root_handle: ResourceHandleId,
     ) -> Result<Self, MiddlewareError> {
         let dir = session_plan_dir.into();
+        validate_sandbox_root_handle(&sandbox_root_handle)?;
         validate_session_plan_dir(&dir)?;
-        if workspace_root.as_os_str().is_empty() {
-            return Err(MiddlewareError::InvalidConstraint(
-                "workspace_root must not be empty".to_owned(),
-            ));
-        }
-        if dir == workspace_root || workspace_root.starts_with(&dir) {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: dir.display().to_string(),
-                reason: "session_plan_dir must not equal or enclose the read-only workspace root"
-                    .to_owned(),
-            });
-        }
+        validate_workspace_root(workspace_root)?;
+        ensure_distinct_from_workspace(&dir, workspace_root)?;
         Self::new(dir, slug, sandbox_root_handle)
     }
 
@@ -168,11 +153,16 @@ impl PlanSandbox {
     /// 1. `local://<slug>-plan.md` (with `root_handle` absent or equal to `sandbox_root_handle`).
     /// 2. `<slug>-plan.md` paired explicitly with `root_handle == Some(sandbox_root_handle)`.
     /// 3. Exact absolute path matching [`Self::resolved_file_path`] with zero `.`/`..` components
-    ///    and no symlink escape on disk.
+    ///    and no symlink (at leaf, parent, or any intermediate ancestor) on disk.
+    ///
+    /// Returns the canonical path (free of Windows `\\?\` verbatim prefixes via
+    /// [`oms_platform_user::canonicalize`]) when `session_plan_dir` exists on disk, or
+    /// [`Self::resolved_file_path`] when `session_plan_dir` has not yet been created.
     ///
     /// Everything else (sibling files, subdirectories, traversal `..`, bare relative paths
     /// without `sandbox_root_handle`, `"workspace"` handle, other URL schemes, `local://PLAN.md`,
-    /// NUL/control bytes, or symlinks) fails closed with [`MiddlewareError::PlanSandboxViolation`].
+    /// NUL/control bytes, symlinks at any component, or non-`NotFound` I/O errors) fails closed
+    /// with [`MiddlewareError::PlanSandboxViolation`].
     pub fn resolve_writable_target(
         &self,
         raw_target: &str,
@@ -231,8 +221,7 @@ impl PlanSandbox {
                     ),
                 });
             }
-            self.reject_on_disk_symlinks(raw_target)?;
-            return Ok(self.resolved_file_path.clone());
+            return self.resolve_checked_sandbox_target(raw_target);
         }
 
         if raw_target.contains("://") || raw_target.starts_with("local:/") {
@@ -261,8 +250,7 @@ impl PlanSandbox {
                     ),
                 });
             }
-            self.reject_on_disk_symlinks(raw_target)?;
-            return Ok(self.resolved_file_path.clone());
+            return self.resolve_checked_sandbox_target(raw_target);
         }
 
         if !cfg!(windows) && raw_target.contains('\\') {
@@ -298,10 +286,7 @@ impl PlanSandbox {
                 reason: "traversal segments (`.` or `..`) are forbidden in Plan Mode".to_owned(),
             });
         }
-
-        let matches_exact = candidate == self.resolved_file_path
-            || self.matches_canonical_disk_path(candidate, raw_target)?;
-        if !matches_exact {
+        if candidate.file_name() != Some(OsStr::new(self.relative_path.as_str())) {
             return Err(MiddlewareError::PlanSandboxViolation {
                 target: raw_target.to_owned(),
                 reason: format!(
@@ -311,14 +296,43 @@ impl PlanSandbox {
             });
         }
 
-        self.reject_on_disk_symlinks(raw_target)?;
+        let Some(candidate_parent) = candidate.parent() else {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: raw_target.to_owned(),
+                reason: "candidate path has no parent directory".to_owned(),
+            });
+        };
+
+        // Check `session_plan_dir` and all of its ancestors fail-closed.
+        let existing_sandbox_dir =
+            open_dir_rejecting_ancestor_symlinks(&self.session_plan_dir, raw_target, true)?;
+        if existing_sandbox_dir.is_some() {
+            return self.verify_on_disk_confinement(candidate);
+        }
+
+        // `session_plan_dir` does not exist yet on disk; still verify all existing ancestors of
+        // `candidate_parent` are symlink-free and require exact lexical equality.
+        let _existing_candidate_parent =
+            open_dir_rejecting_ancestor_symlinks(candidate_parent, raw_target, true)?;
+        if candidate != self.resolved_file_path {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: raw_target.to_owned(),
+                reason: format!(
+                    "path does not match exact active session plan file `{}`",
+                    self.resolved_file_path.display()
+                ),
+            });
+        }
         Ok(self.resolved_file_path.clone())
     }
 
     /// Perform strict on-disk confinement verification when `session_plan_dir` exists on disk.
     ///
-    /// Canonicalizes `session_plan_dir`, rejects any symlink (including dangling symlinks) at
-    /// `candidate` or `session_plan_dir`, and confirms `candidate` resolves strictly to
+    /// Opens `session_plan_dir` and every ancestor component of both `session_plan_dir` and
+    /// `candidate.parent()` via [`oms_platform_fs_safe::ConfinedRoot`], canonicalizes with
+    /// [`oms_platform_user::canonicalize`] (stripping Windows `\\?\` verbatim prefixes per
+    /// `CS-48`), rejects any symlink (including dangling symlinks) or non-regular file at
+    /// `candidate`, and confirms `candidate` resolves strictly to
     /// `<canonical_session_plan_dir>/<slug>-plan.md`.
     pub fn verify_on_disk_confinement(&self, candidate: &Path) -> Result<PathBuf, MiddlewareError> {
         let target_display = candidate.display().to_string();
@@ -342,25 +356,19 @@ impl PlanSandbox {
             });
         }
 
-        let dir_meta = std::fs::symlink_metadata(&self.session_plan_dir).map_err(|err| {
-            MiddlewareError::PlanSandboxViolation {
-                target: target_display.clone(),
-                reason: format!("session plan directory cannot be inspected: {err}"),
-            }
-        })?;
-        if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        let Some(confined_dir) =
+            open_dir_rejecting_ancestor_symlinks(&self.session_plan_dir, &target_display, false)?
+        else {
             return Err(MiddlewareError::PlanSandboxViolation {
                 target: target_display,
-                reason: "session plan directory must be a real non-symlink directory".to_owned(),
+                reason: "session plan directory does not exist".to_owned(),
             });
-        }
-
-        let canonical_dir = std::fs::canonicalize(&self.session_plan_dir).map_err(|err| {
-            MiddlewareError::PlanSandboxViolation {
-                target: target_display.clone(),
-                reason: format!("cannot canonicalize session plan directory: {err}"),
-            }
-        })?;
+        };
+        let canonical_dir = canonicalize_dir(
+            &self.session_plan_dir,
+            &target_display,
+            "session plan directory",
+        )?;
 
         let Some(parent) = candidate.parent() else {
             return Err(MiddlewareError::PlanSandboxViolation {
@@ -368,23 +376,9 @@ impl PlanSandbox {
                 reason: "candidate path has no parent directory".to_owned(),
             });
         };
-        let parent_meta = std::fs::symlink_metadata(parent).map_err(|err| {
-            MiddlewareError::PlanSandboxViolation {
-                target: target_display.clone(),
-                reason: format!("candidate parent cannot be inspected: {err}"),
-            }
-        })?;
-        if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: target_display,
-                reason: "candidate parent must be a real non-symlink directory".to_owned(),
-            });
-        }
-        let canonical_parent =
-            std::fs::canonicalize(parent).map_err(|err| MiddlewareError::PlanSandboxViolation {
-                target: target_display.clone(),
-                reason: format!("cannot canonicalize candidate parent: {err}"),
-            })?;
+        let _confined_parent =
+            open_dir_rejecting_ancestor_symlinks(parent, &target_display, false)?;
+        let canonical_parent = canonicalize_dir(parent, &target_display, "candidate parent")?;
         if canonical_parent != canonical_dir {
             return Err(MiddlewareError::PlanSandboxViolation {
                 target: target_display,
@@ -392,35 +386,20 @@ impl PlanSandbox {
             });
         }
 
-        match std::fs::symlink_metadata(candidate) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(MiddlewareError::PlanSandboxViolation {
-                        target: target_display,
-                        reason: "plan file must not be a symlink".to_owned(),
-                    });
-                }
-                if !meta.file_type().is_file() {
-                    return Err(MiddlewareError::PlanSandboxViolation {
-                        target: target_display,
-                        reason: "plan file target must be a regular file".to_owned(),
-                    });
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: target_display,
-                    reason: format!("cannot inspect plan file candidate: {err}"),
-                });
-            }
-        }
+        verify_plan_file_not_symlink_under_dir(
+            &confined_dir,
+            self.relative_path.as_str(),
+            &target_display,
+        )?;
 
         Ok(canonical_dir.join(self.relative_path.as_str()))
     }
 
     /// Evaluate whether a `SchedulingClass::Write` [`ToolInvocation`] strictly targets ONLY this
     /// exact active session plan file with non-destructive semantics and confined capabilities.
+    ///
+    /// Returns the canonical resolved [`PathBuf`] for the active plan file (never leaking
+    /// Windows `\\?\` prefixes).
     pub fn permits_write_invocation(
         &self,
         invocation: &ToolInvocation,
@@ -428,12 +407,17 @@ impl PlanSandbox {
         if is_destructive_tool_id(&invocation.tool_id) {
             return Err(MiddlewareError::PlanSandboxViolation {
                 target: invocation.tool_id.clone(),
-                reason: "deleting, removing, or renaming files is forbidden in Plan Mode"
-                    .to_owned(),
+                reason:
+                    "deleting, removing, renaming, or truncating files is forbidden in Plan Mode"
+                        .to_owned(),
             });
         }
 
-        self.verify_granted_capabilities(&invocation.granted_capabilities)?;
+        verify_granted_capabilities(
+            &self.sandbox_root_handle,
+            &self.relative_path,
+            &invocation.granted_capabilities,
+        )?;
 
         let Some(args_obj) = invocation.arguments_json.as_object() else {
             return Err(MiddlewareError::PlanSandboxViolation {
@@ -443,39 +427,7 @@ impl PlanSandbox {
             });
         };
 
-        for forbidden_key in FORBIDDEN_WRITE_ARG_KEYS {
-            if let Some(value) = args_obj.get(*forbidden_key) {
-                let harmless_false = matches!(value, serde_json::Value::Bool(false))
-                    || matches!(value, serde_json::Value::Null);
-                if !harmless_false {
-                    return Err(MiddlewareError::PlanSandboxViolation {
-                        target: (*forbidden_key).to_owned(),
-                        reason: format!(
-                            "argument `{forbidden_key}` is forbidden in Plan Mode (renames/moves/deletes denied)"
-                        ),
-                    });
-                }
-            }
-        }
-
-        if let Some(op_val) = args_obj.get("op") {
-            let Some(op_str) = op_val.as_str() else {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: "op".to_owned(),
-                    reason: "argument `op` must be a string".to_owned(),
-                });
-            };
-            let op_lower = op_str.to_ascii_lowercase();
-            if matches!(
-                op_lower.as_str(),
-                "delete" | "remove" | "rm" | "rename" | "move" | "mv"
-            ) {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: op_str.to_owned(),
-                    reason: format!("operation `{op_str}` is forbidden in Plan Mode"),
-                });
-            }
-        }
+        validate_write_arguments(args_obj)?;
 
         let arg_root_handle = match args_obj.get("root_handle") {
             Some(serde_json::Value::String(raw)) => {
@@ -530,6 +482,18 @@ impl PlanSandbox {
             let patch_targets = extract_hashline_patch_targets(patch_text)?;
             for target in patch_targets {
                 let resolved = self.resolve_writable_target(&target, arg_root_handle.as_ref())?;
+                if !target.starts_with(LOCAL_PLAN_SCHEME)
+                    && arg_root_handle.as_ref() != Some(&self.sandbox_root_handle)
+                    && resolved.to_str() != Some(target.as_str())
+                {
+                    return Err(MiddlewareError::PlanSandboxViolation {
+                        target,
+                        reason: format!(
+                            "absolute path in patch header must match canonical plan path `{}`",
+                            resolved.display()
+                        ),
+                    });
+                }
                 resolved_any = Some(resolved);
             }
         }
@@ -543,111 +507,58 @@ impl PlanSandbox {
         })
     }
 
-    fn verify_granted_capabilities(
-        &self,
-        capabilities: &[CapabilitySpec],
-    ) -> Result<(), MiddlewareError> {
-        for capability in capabilities {
-            match capability {
-                CapabilitySpec::FsRead { .. }
-                | CapabilitySpec::SessionRead { .. }
-                | CapabilitySpec::ArtifactRead { .. } => {}
-                CapabilitySpec::FsWrite {
-                    root_handle,
-                    subpath,
-                    ..
-                } => {
-                    if root_handle != &self.sandbox_root_handle {
-                        return Err(MiddlewareError::PlanSandboxViolation {
-                            target: root_handle.to_string(),
-                            reason: format!(
-                                "FsWrite capability targets `{root_handle}`, not plan sandbox `{}`",
-                                self.sandbox_root_handle
-                            ),
-                        });
-                    }
-                    if subpath.as_ref() != Some(&self.relative_path) {
-                        let actual = subpath
-                            .as_ref()
-                            .map_or_else(|| "<entire root>".to_owned(), ToString::to_string);
-                        return Err(MiddlewareError::PlanSandboxViolation {
-                            target: actual,
-                            reason: format!(
-                                "FsWrite capability must be narrowed to exact file `{}`",
-                                self.relative_path
-                            ),
-                        });
-                    }
-                }
-                CapabilitySpec::SessionAppend { .. }
-                | CapabilitySpec::ProcessSpawn { .. }
-                | CapabilitySpec::NetworkConnect { .. }
-                | CapabilitySpec::SecretUse { .. }
-                | CapabilitySpec::Delegate { .. } => {
-                    return Err(MiddlewareError::PlanSandboxViolation {
-                        target: format!("{capability:?}"),
-                        reason: "non-sandbox capability is forbidden in Plan Mode".to_owned(),
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
+    /// Rewrite any non-canonical absolute path argument in `invocation.arguments_json` to
+    /// `canonical_target`, returning `Ok(Some(rewritten_json))` when a rewrite is needed or
+    /// `Ok(None)` when all arguments are already canonical/virtual.
+    pub(crate) fn canonicalize_write_arguments(
+        invocation: &ToolInvocation,
+        canonical_target: &Path,
+    ) -> Result<Option<serde_json::Value>, MiddlewareError> {
+        let Some(args_obj) = invocation.arguments_json.as_object() else {
+            return Ok(None);
+        };
+        let mut rewritten_obj: Option<serde_json::Map<String, serde_json::Value>> = None;
 
-    fn reject_on_disk_symlinks(&self, raw_target: &str) -> Result<(), MiddlewareError> {
-        if let Ok(meta) = std::fs::symlink_metadata(&self.session_plan_dir) {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        for path_key in PATH_ARG_KEYS {
+            let Some(raw_path) = args_obj.get(*path_key).and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if raw_path.starts_with(LOCAL_PLAN_SCHEME) || !Path::new(raw_path).is_absolute() {
+                continue;
+            }
+            let Some(canonical_str) = canonical_target.to_str() else {
                 return Err(MiddlewareError::PlanSandboxViolation {
-                    target: raw_target.to_owned(),
-                    reason: "session plan directory is a symlink or non-directory on disk"
+                    target: raw_path.to_owned(),
+                    reason: "canonical plan path is not valid UTF-8 and cannot be safely rewritten"
                         .to_owned(),
                 });
+            };
+            if raw_path != canonical_str {
+                let map = rewritten_obj.get_or_insert_with(|| args_obj.clone());
+                map.insert(
+                    (*path_key).to_owned(),
+                    serde_json::Value::String(canonical_str.to_owned()),
+                );
             }
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&self.resolved_file_path) {
-            if meta.file_type().is_symlink() {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: raw_target.to_owned(),
-                    reason: "active plan file path is a symlink on disk".to_owned(),
-                });
-            }
-            if !meta.file_type().is_file() {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: raw_target.to_owned(),
-                    reason: "active plan file path is not a regular file on disk".to_owned(),
-                });
-            }
-        }
-        Ok(())
+
+        Ok(rewritten_obj.map(serde_json::Value::Object))
     }
 
-    fn matches_canonical_disk_path(
-        &self,
-        candidate: &Path,
-        raw_target: &str,
-    ) -> Result<bool, MiddlewareError> {
-        if candidate.file_name() != Some(OsStr::new(self.relative_path.as_str())) {
-            return Ok(false);
-        }
-        let Ok(canonical_dir) = std::fs::canonicalize(&self.session_plan_dir) else {
-            return Ok(false);
+    fn resolve_checked_sandbox_target(&self, raw_target: &str) -> Result<PathBuf, MiddlewareError> {
+        let Some(confined_dir) =
+            open_dir_rejecting_ancestor_symlinks(&self.session_plan_dir, raw_target, true)?
+        else {
+            return Ok(self.resolved_file_path.clone());
         };
-        let Some(parent) = candidate.parent() else {
-            return Ok(false);
-        };
-        let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
-            return Ok(false);
-        };
-        if parent_meta.file_type().is_symlink() {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: raw_target.to_owned(),
-                reason: "candidate parent is a symlink".to_owned(),
-            });
-        }
-        let Ok(canonical_parent) = std::fs::canonicalize(parent) else {
-            return Ok(false);
-        };
-        Ok(canonical_parent == canonical_dir)
+        verify_plan_file_not_symlink_under_dir(
+            &confined_dir,
+            self.relative_path.as_str(),
+            raw_target,
+        )?;
+        let canonical_dir =
+            canonicalize_dir(&self.session_plan_dir, raw_target, "session plan directory")?;
+        Ok(canonical_dir.join(self.relative_path.as_str()))
     }
 }
 
@@ -659,107 +570,4 @@ fn validate_sandbox_root_handle(handle: &ResourceHandleId) -> Result<(), Middlew
         ));
     }
     Ok(())
-}
-
-fn validate_session_plan_dir(dir: &Path) -> Result<(), MiddlewareError> {
-    let raw = dir.as_os_str();
-    if raw.is_empty() {
-        return Err(MiddlewareError::InvalidConstraint(
-            "session_plan_dir must not be empty".to_owned(),
-        ));
-    }
-    if let Some(as_str) = raw.to_str() {
-        if as_str.bytes().any(|byte| byte == 0) {
-            return Err(MiddlewareError::InvalidConstraint(
-                "session_plan_dir must not contain NUL bytes".to_owned(),
-            ));
-        }
-        if has_dot_or_parent_segment(as_str) {
-            return Err(MiddlewareError::InvalidConstraint(
-                "session_plan_dir must not contain `.` or `..` segments".to_owned(),
-            ));
-        }
-    }
-    if dir
-        .components()
-        .any(|comp| matches!(comp, Component::ParentDir | Component::CurDir))
-    {
-        return Err(MiddlewareError::InvalidConstraint(
-            "session_plan_dir must not contain `.` or `..` segments".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-/// Checks raw path segments for `.` or `..` because `std::path::Path::components()` silently
-/// strips interior `.` segments (e.g. `/a/./b`).
-fn has_dot_or_parent_segment(raw_path: &str) -> bool {
-    raw_path
-        .split(['/', '\\'])
-        .any(|segment| segment == "." || segment == "..")
-}
-
-fn is_destructive_tool_id(tool_id: &str) -> bool {
-    let lower = tool_id.to_ascii_lowercase();
-    DESTRUCTIVE_TOOL_PREFIXES.iter().any(|prefix| {
-        lower == *prefix
-            || lower.starts_with(&format!("{prefix}_"))
-            || lower.starts_with(&format!("{prefix}-"))
-    })
-}
-
-/// Extract every target path declared in a `Hashline` patch script (`[PATH#TAG]` / `[PATH]`)
-/// while rejecting `REM`, `MV`, and malformed section headers fail-closed.
-fn extract_hashline_patch_targets(patch_text: &str) -> Result<Vec<String>, MiddlewareError> {
-    let mut targets = Vec::new();
-    for raw_line in patch_text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.starts_with('+') {
-            continue;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed == "*** Begin Patch"
-            || trimmed == "*** End Patch"
-            || trimmed == "*** Abort"
-        {
-            continue;
-        }
-
-        let upper_head = trimmed
-            .split_whitespace()
-            .next()
-            .map(str::to_ascii_uppercase);
-        if matches!(upper_head.as_deref(), Some("REM" | "MV")) {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: trimmed.to_owned(),
-                reason: "REM and MV patch operations are forbidden in Plan Mode".to_owned(),
-            });
-        }
-
-        if let Some(after_open) = trimmed.strip_prefix('[') {
-            let Some(inside) = after_open.strip_suffix(']') else {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: trimmed.to_owned(),
-                    reason: "malformed section header in patch".to_owned(),
-                });
-            };
-            let raw_path = inside
-                .rsplit_once('#')
-                .map_or(inside, |(path_part, _tag)| path_part);
-            let unquoted = raw_path
-                .strip_prefix('"')
-                .and_then(|rest| rest.strip_suffix('"'))
-                .unwrap_or(raw_path);
-            targets.push(unquoted.to_owned());
-        }
-    }
-
-    if targets.is_empty() {
-        return Err(MiddlewareError::PlanSandboxViolation {
-            target: "patch".to_owned(),
-            reason: "patch contained no `[PATH#TAG]` section headers".to_owned(),
-        });
-    }
-    Ok(targets)
 }

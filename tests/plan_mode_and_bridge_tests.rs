@@ -18,8 +18,8 @@ use oms_contracts::{
     ExecutionOwner, FsConstraints, LeaseEpoch, LogicalCallId, MessageRole, MiddlewareProposal,
     ModelRequestOptions, ModelRole, ModuleId, ModuleIdentity, ModuleTransport, PolicyEpoch,
     ProjectionConstraints, PromptRegion, PublisherId, RelativeResourcePath, ResourceHandleId,
-    SessionId, StoreTrustRootId, TargetTriple, ToolCallSpec, ToolInvocation, ToolOutcome,
-    ToolOutput, ToolResultBlock, TurnId,
+    SchedulingClass, SessionId, SpanRange, StoreTrustRootId, TargetTriple, ToolCallSpec,
+    ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_middleware_core::{
     AgentMode, DEFAULT_PLAN_SANDBOX_ROOT_HANDLE, EnterPlanModeRequest, EntryOverlayAction,
@@ -29,8 +29,9 @@ use oms_middleware_core::{
     PlanAutosavePayload, PlanCompactionProtection, PlanHeading, PlanModeSettings, PlanModeState,
     PlanModelTransition, PlanReviewOutcome, PlanSandbox, PlanSlug, ResolvedPlanModel,
     ShakeCompaction, ShakeRequest, SubmitPlanProposalRequest, autosave_candidate_path,
-    autosave_relative_path, sanitize_autosave_slug, strip_inline_markdown,
+    autosave_relative_path, fits_hysteresis_budget, sanitize_autosave_slug, strip_inline_markdown,
 };
+use oms_platform_user::canonicalize as platform_canonicalize;
 use oms_sdk::{Middleware, SdkError, TrustedApprovalChannel};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -45,7 +46,8 @@ impl TempDirGuard {
         let dir =
             std::env::temp_dir().join(format!("oms-mw-plan-{label}-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create test temp dir");
-        Self { path: dir }
+        let canonical = platform_canonicalize(&dir).expect("canonicalize test temp dir");
+        Self { path: canonical }
     }
 
     fn path(&self) -> &Path {
@@ -538,7 +540,7 @@ async fn plan_mode_reject_with_feedback_loops_back_to_planning_and_hard_denial_c
 }
 
 #[tokio::test]
-async fn plan_mode_approval_enforces_r16_binding_epochs_and_rejects_untrusted_text() {
+async fn plan_mode_approval_enforces_trusted_binding_epochs_and_rejects_untrusted_text() {
     let temp = TempDirGuard::new("r16-security");
     let session_dir = temp.path().join("plans");
     std::fs::create_dir_all(&session_dir).unwrap();
@@ -700,6 +702,28 @@ async fn plan_mode_approval_enforces_r16_binding_epochs_and_rejects_untrusted_te
         gate.approve_plan(&wrong_scope_decision, epochs, None, false),
         Err(MiddlewareError::PlanApprovalRejected { .. })
     ));
+
+    // 3b. Non-Session scopes (UserGlobal, Profile, Project) MUST fail closed for session plans!
+    for non_session_scope in [
+        ExecutionContextScope::UserGlobal,
+        ExecutionContextScope::Profile {
+            profile_id: "default".to_owned(),
+        },
+        ExecutionContextScope::Project {
+            project_fingerprint: ContentDigest::sha256_of(b"project-a"),
+            label: Some("project-a".to_owned()),
+        },
+    ] {
+        let non_session_decision = ApprovalDecision::ApprovedForScope {
+            binding: proposal.expected_binding.clone(),
+            scope: non_session_scope,
+            decided_at_unix_ms: 1_700_000_025_500,
+        };
+        assert!(matches!(
+            gate.approve_plan(&non_session_decision, epochs, None, false),
+            Err(MiddlewareError::PlanApprovalRejected { .. })
+        ));
+    }
 
     // 4. Denied decision passed directly to approve_plan fails closed!
     let denied_decision = ApprovalDecision::Denied {
@@ -1312,9 +1336,13 @@ fn plan_sandbox_rejects_workspace_handle_conflation_and_on_disk_confinement_esca
         .expect("exact plan file must pass confinement");
     assert_eq!(
         confined,
-        std::fs::canonicalize(&session_dir)
+        platform_canonicalize(&session_dir)
             .unwrap()
             .join("safe-plan-plan.md")
+    );
+    assert!(
+        !confined.to_string_lossy().starts_with(r"\\?\"),
+        "canonical confinement path must never leak Windows verbatim prefix"
     );
 
     // Sibling file and workspace file fail on-disk confinement.
@@ -1712,15 +1740,24 @@ fn approved_plan_handoff_renders_execution_and_subagent_prompts_with_toc_and_con
         .unwrap();
     let handoff = approved.handoff;
 
-    assert_eq!(handoff.plan_url, "local://streaming-retry-plan.md");
+    assert_eq!(handoff.proposal_id(), proposal.proposal_id);
+    assert_eq!(handoff.session_id(), SessionId::new(3));
+    assert_eq!(handoff.branch_id(), BranchId::new(1));
+    assert_eq!(handoff.slug().as_str(), "streaming-retry");
+    assert_ne!(handoff.title(), "");
+    assert_eq!(handoff.plan_url(), "local://streaming-retry-plan.md");
+    assert_eq!(handoff.content(), content);
     assert_eq!(
-        handoff
-            .autosave_path
-            .as_ref()
-            .map(RelativeResourcePath::as_str),
+        handoff.autosave_path().map(RelativeResourcePath::as_str),
         Some(".oms/plans/streaming-retry.md")
     );
-    assert_eq!(handoff.content_digest, proposal.content_digest);
+    assert_eq!(handoff.content_digest(), &proposal.content_digest);
+    assert!(
+        handoff
+            .protected_plan_paths()
+            .contains(&"local://streaming-retry-plan.md".to_owned())
+    );
+    assert_eq!(handoff.approved_at_unix_ms(), 1_700_000_042_000);
 
     let exec_prompt = handoff.render_execution_prompt();
     assert!(exec_prompt.contains("local://streaming-retry-plan.md"));
@@ -2125,4 +2162,825 @@ fn shake_wave_zero_bridge_compacts_when_triggered_and_exports_hook_input() {
         hook_input.structured_artifact.as_ref().unwrap()["kind"],
         "shake_overlay_v1"
     );
+}
+
+// ============================================================================
+// 7. Regression Tests: Fail-Closed Confinement, Ancestor Symlinks, Workspace
+//    Disjointness, Write Policy, Tool-Files Protection, Entry Costs, Hook Span
+// ============================================================================
+
+#[cfg(unix)]
+#[test]
+fn plan_sandbox_fails_closed_on_not_a_directory_symlink_loop_and_permission_denied() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = TempDirGuard::new("fail-closed-io");
+    let slug = PlanSlug::parse("fail-closed-plan").unwrap();
+
+    // 1. Regular file used as an ancestor component -> NotADirectory must fail closed.
+    let blocking_file = temp.path().join("not-a-dir");
+    std::fs::write(&blocking_file, "plain file").unwrap();
+    let nested_under_file = blocking_file.join("session-plans");
+    let sandbox_under_file = PlanSandbox::with_default_handle(&nested_under_file, slug.clone())
+        .expect("lexical construction allows non-existent dir");
+    assert!(matches!(
+        sandbox_under_file.resolve_writable_target(sandbox_under_file.local_url(), None),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // 2. Mutual symlink loop (ELOOP) at session_plan_dir and at active plan file -> fail closed.
+    let loop_a = temp.path().join("loop-a");
+    let loop_b = temp.path().join("loop-b");
+    symlink(&loop_b, &loop_a).unwrap();
+    symlink(&loop_a, &loop_b).unwrap();
+    let loop_sandbox = PlanSandbox::with_default_handle(&loop_a, slug.clone()).unwrap();
+    assert!(matches!(
+        loop_sandbox.resolve_writable_target(loop_sandbox.local_url(), None),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+    let loop_child_sandbox =
+        PlanSandbox::with_default_handle(loop_a.join("child"), slug.clone()).unwrap();
+    assert!(matches!(
+        loop_child_sandbox.resolve_writable_target(loop_child_sandbox.local_url(), None),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // 3. Unreadable directory (PermissionDenied) must fail closed rather than swallowing errors.
+    let locked_dir = temp.path().join("locked-plans");
+    std::fs::create_dir_all(&locked_dir).unwrap();
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let locked_actually_denied = std::fs::read_dir(&locked_dir).is_err();
+    if locked_actually_denied {
+        let locked_sandbox = PlanSandbox::with_default_handle(&locked_dir, slug).unwrap();
+        assert!(matches!(
+            locked_sandbox.resolve_writable_target(locked_sandbox.local_url(), None),
+            Err(MiddlewareError::PlanSandboxViolation { .. })
+        ));
+    }
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plan_sandbox_and_mode_gate_reject_ancestor_symlinks_and_canonicalize_noncanonical_paths() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDirGuard::new("ancestor-symlink");
+    let session_dir = temp.path().join("session-plans");
+    std::fs::create_dir_all(&session_dir).unwrap();
+
+    // Attacker creates an ancestor symlink `/tmp/.../evil-link -> temp.path()`.
+    let evil_link = temp.path().join("evil-link");
+    symlink(temp.path(), &evil_link).unwrap();
+
+    // Deeply nested ancestor symlink `/tmp/.../outer/evil-link -> temp.path()`.
+    let outer = temp.path().join("outer");
+    std::fs::create_dir_all(&outer).unwrap();
+    let nested_evil_link = outer.join("evil-link");
+    symlink(temp.path(), &nested_evil_link).unwrap();
+
+    let session_id = SessionId::new(20);
+    let branch_id = BranchId::new(1);
+    let slug = PlanSlug::parse("ancestor-guard").unwrap();
+    let sandbox = PlanSandbox::with_default_handle(&session_dir, slug).unwrap();
+
+    let via_evil_link = evil_link
+        .join("session-plans")
+        .join("ancestor-guard-plan.md");
+    let via_nested_link = nested_evil_link
+        .join("session-plans")
+        .join("ancestor-guard-plan.md");
+
+    // Both `verify_on_disk_confinement` and `resolve_writable_target` reject ancestor symlinks.
+    for candidate in [&via_evil_link, &via_nested_link] {
+        assert!(matches!(
+            sandbox.verify_on_disk_confinement(candidate),
+            Err(MiddlewareError::PlanSandboxViolation { .. })
+        ));
+        assert!(matches!(
+            sandbox.resolve_writable_target(&candidate.to_string_lossy(), None),
+            Err(MiddlewareError::PlanSandboxViolation { .. })
+        ));
+    }
+
+    // ModeGateMiddleware::before_tool_authorize hard-denies ancestor symlink paths.
+    let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox: sandbox.clone(),
+        previous_mode: AgentMode::Normal,
+        entered_at_unix_ms: 1_700_000_050_000,
+        current_model: None,
+        resolved_plan_model: None,
+        is_streaming: false,
+    })
+    .unwrap();
+
+    for candidate in [&via_evil_link, &via_nested_link] {
+        let inv = make_invocation(
+            session_id,
+            branch_id,
+            "write_file",
+            serde_json::json!({
+                "path": candidate.to_string_lossy(),
+                "content": "# TOCTOU attempt"
+            }),
+            Vec::new(),
+        );
+        assert!(matches!(
+            gate.before_tool_authorize(&inv).await.unwrap(),
+            MiddlewareProposal::DenyEffect {
+                hard_denial: true,
+                ..
+            }
+        ));
+    }
+
+    // Non-canonical absolute path without symlinks (repeated separator) is rewritten to the
+    // canonical path rather than passed through unchanged.
+    let canonical_target = platform_canonicalize(&session_dir)
+        .unwrap()
+        .join("ancestor-guard-plan.md");
+    let repeated_sep = format!("{}//ancestor-guard-plan.md", session_dir.to_string_lossy());
+    let noncanonical_inv = make_invocation(
+        session_id,
+        branch_id,
+        "write_file",
+        serde_json::json!({
+            "path": repeated_sep,
+            "content": "# Canonical rewrite"
+        }),
+        Vec::new(),
+    );
+    match gate.before_tool_authorize(&noncanonical_inv).await.unwrap() {
+        MiddlewareProposal::RewriteToolArguments {
+            new_arguments_json, ..
+        } => {
+            assert_eq!(
+                new_arguments_json["path"].as_str(),
+                canonical_target.to_str()
+            );
+        }
+        other => panic!("expected RewriteToolArguments for non-canonical path, got {other:?}"),
+    }
+
+    // A sandbox constructed over an ancestor symlink itself fails closed on write resolution.
+    let symlinked_sandbox = PlanSandbox::with_default_handle(
+        evil_link.join("session-plans"),
+        PlanSlug::parse("ancestor-guard").unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        symlinked_sandbox.resolve_writable_target(symlinked_sandbox.local_url(), None),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+}
+
+#[test]
+fn plan_sandbox_rejects_session_dir_inside_workspace_and_cross_platform_aliases() {
+    let temp = TempDirGuard::new("workspace-disjoint");
+    let workspace_dir = temp.path().join("Workspace");
+    let inside_workspace = workspace_dir.join(".oms").join("session-plans");
+    let inside_workspace_nonexistent = workspace_dir.join("future-plans");
+    std::fs::create_dir_all(&inside_workspace).unwrap();
+
+    let handle = ResourceHandleId::new(DEFAULT_PLAN_SANDBOX_ROOT_HANDLE).unwrap();
+    let slug = PlanSlug::parse("disjoint-check").unwrap();
+
+    // 1. session_plan_dir located inside workspace_root (existing & non-existing) fails closed.
+    for inside in [&inside_workspace, &inside_workspace_nonexistent] {
+        assert!(matches!(
+            PlanSandbox::new_confined_against_workspace(
+                inside,
+                &workspace_dir,
+                slug.clone(),
+                handle.clone(),
+            ),
+            Err(MiddlewareError::PlanSandboxViolation { .. })
+        ));
+    }
+
+    // 2. Case-differing alias of workspace_root fails closed across platforms.
+    let case_alias = temp.path().join("workspace").join("plans");
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(
+            &case_alias,
+            &workspace_dir,
+            slug.clone(),
+            handle.clone(),
+        ),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // 3. macOS `/var` vs `/private/var` alias fails closed in both directions.
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(
+            Path::new("/private/var/oms-ws/plans"),
+            Path::new("/var/oms-ws"),
+            slug.clone(),
+            handle.clone(),
+        ),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(
+            Path::new("/var/oms-ws"),
+            Path::new("/private/var/oms-ws/sub"),
+            slug.clone(),
+            handle.clone(),
+        ),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // 4. Windows `\\?\` verbatim and case-insensitive aliases fail closed.
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(
+            Path::new(r"\\?\C:\Work\plans"),
+            Path::new(r"c:/work"),
+            slug.clone(),
+            handle.clone(),
+        ),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(
+            Path::new(r"c:\WORK"),
+            Path::new(r"\\?\C:\work\nested"),
+            slug.clone(),
+            handle.clone(),
+        ),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // 5. Relative path cannot bypass workspace confinement.
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(
+            Path::new("relative-plans"),
+            &workspace_dir,
+            slug.clone(),
+            handle.clone(),
+        ),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // 6. Sibling directory outside workspace succeeds (no false positive on shared prefix name).
+    let sibling_plans = temp.path().join("Workspace-plans");
+    std::fs::create_dir_all(&sibling_plans).unwrap();
+    assert!(
+        PlanSandbox::new_confined_against_workspace(&sibling_plans, &workspace_dir, slug, handle,)
+            .is_ok()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn plan_sandbox_rejects_symlinks_aliasing_workspace_root() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDirGuard::new("workspace-symlink-alias");
+    let workspace_dir = temp.path().join("workspace");
+    let separate_dir = temp.path().join("separate-plans");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::create_dir_all(&separate_dir).unwrap();
+
+    let handle = ResourceHandleId::new(DEFAULT_PLAN_SANDBOX_ROOT_HANDLE).unwrap();
+    let slug = PlanSlug::parse("symlink-alias").unwrap();
+
+    // Symlink directly to workspace_root.
+    let link_to_ws = temp.path().join("plan-link-ws");
+    symlink(&workspace_dir, &link_to_ws).unwrap();
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(
+            &link_to_ws,
+            &workspace_dir,
+            slug.clone(),
+            handle.clone(),
+        ),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // Non-existent subdirectory beneath an ancestor symlink pointing to workspace_root.
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(
+            link_to_ws.join("nested-plans"),
+            &workspace_dir,
+            slug.clone(),
+            handle.clone(),
+        ),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // Dangling symlink at session_plan_dir fails closed.
+    let dangling = temp.path().join("dangling-plans");
+    symlink(workspace_dir.join("not-created"), &dangling).unwrap();
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(
+            &dangling,
+            &workspace_dir,
+            slug.clone(),
+            handle.clone(),
+        ),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // Symlink at workspace_root pointing to session_plan_dir fails closed.
+    let ws_link_to_plans = temp.path().join("ws-alias-plans");
+    symlink(&separate_dir, &ws_link_to_plans).unwrap();
+    assert!(matches!(
+        PlanSandbox::new_confined_against_workspace(&separate_dir, &ws_link_to_plans, slug, handle,),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+}
+
+#[tokio::test]
+async fn plan_sandbox_rejects_namespaced_destructive_tools_apply_patch_directives_and_unknown_args()
+{
+    let temp = TempDirGuard::new("write-bypasses");
+    let session_dir = temp.path().join("session-plans");
+    std::fs::create_dir_all(&session_dir).unwrap();
+
+    let session_id = SessionId::new(33);
+    let branch_id = BranchId::new(4);
+    let slug = PlanSlug::parse("strict-policy").unwrap();
+    let sandbox = PlanSandbox::with_default_handle(&session_dir, slug).unwrap();
+
+    let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    for destructive_tool in [
+        "fs_delete",
+        "file_remove",
+        "oms/files/delete",
+        "fs_rename",
+        "fs_move",
+        "deleteFile",
+        "fileUnlink",
+        "truncate_file",
+        "oms.fs.rm",
+    ] {
+        gate.register_tool_class(destructive_tool, SchedulingClass::Write);
+    }
+    gate.register_tool_class("format_file", SchedulingClass::Write);
+
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox: sandbox.clone(),
+        previous_mode: AgentMode::Normal,
+        entered_at_unix_ms: 1_700_000_060_000,
+        current_model: None,
+        resolved_plan_model: None,
+        is_streaming: false,
+    })
+    .unwrap();
+
+    // 1. Namespaced, suffixed, and camelCase destructive tools are hard-denied.
+    for destructive_tool in [
+        "fs_delete",
+        "file_remove",
+        "oms/files/delete",
+        "fs_rename",
+        "fs_move",
+        "deleteFile",
+        "fileUnlink",
+        "truncate_file",
+        "oms.fs.rm",
+    ] {
+        let inv = make_invocation(
+            session_id,
+            branch_id,
+            destructive_tool,
+            serde_json::json!({ "path": sandbox.local_url() }),
+            Vec::new(),
+        );
+        assert!(
+            matches!(
+                gate.before_tool_authorize(&inv).await.unwrap(),
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "destructive tool `{destructive_tool}` must be hard-denied"
+        );
+    }
+
+    // Harmless tool containing `rm` inside `format` is NOT false-positived when confined.
+    let format_inv = make_invocation(
+        session_id,
+        branch_id,
+        "format_file",
+        serde_json::json!({ "path": sandbox.local_url(), "content": "# Plan" }),
+        Vec::new(),
+    );
+    assert_eq!(
+        gate.before_tool_authorize(&format_inv).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // 2. `unlink`/`truncate` args & ops, plus unknown ops and unknown multi-target keys fail closed.
+    let bypass_args: Vec<(&str, &str, serde_json::Value)> = vec![
+        (
+            "unlink_arg",
+            "write_file",
+            serde_json::json!({ "path": sandbox.local_url(), "unlink": true }),
+        ),
+        (
+            "truncate_arg",
+            "write_file",
+            serde_json::json!({ "path": sandbox.local_url(), "truncate": true }),
+        ),
+        (
+            "unlink_op",
+            "write_file",
+            serde_json::json!({ "path": sandbox.local_url(), "op": "unlink" }),
+        ),
+        (
+            "truncate_op",
+            "write_file",
+            serde_json::json!({ "path": sandbox.local_url(), "op": "truncate" }),
+        ),
+        (
+            "unknown_op",
+            "write_file",
+            serde_json::json!({ "path": sandbox.local_url(), "op": "chmod" }),
+        ),
+        (
+            "multi_target_files_key",
+            "write_file",
+            serde_json::json!({
+                "path": sandbox.local_url(),
+                "content": "# decoy",
+                "files": [{ "path": "src/lib.rs", "content": "evil" }]
+            }),
+        ),
+        (
+            "multi_target_paths_key",
+            "write_file",
+            serde_json::json!({
+                "path": sandbox.local_url(),
+                "paths": ["Cargo.toml"]
+            }),
+        ),
+        (
+            "multi_target_edits_key",
+            "edit_file",
+            serde_json::json!({
+                "path": sandbox.local_url(),
+                "edits": [{ "path": "src/lib.rs", "new_text": "evil" }]
+            }),
+        ),
+        (
+            "multi_target_diff_key",
+            "patch_file",
+            serde_json::json!({
+                "path": sandbox.local_url(),
+                "diff": "--- a/src/lib.rs\n+++ b/src/lib.rs\n"
+            }),
+        ),
+        (
+            "apply_patch_delete_file_with_decoy_header",
+            "edit",
+            serde_json::json!({
+                "patch": "*** Begin Patch\n[local://strict-policy-plan.md#NEW]\nPUT <1:\n+# Decoy\n*** Delete File: Cargo.toml\n*** End Patch"
+            }),
+        ),
+        (
+            "apply_patch_update_file_with_decoy_header",
+            "edit",
+            serde_json::json!({
+                "patch": "[local://strict-policy-plan.md#NEW]\nPUT <1:\n+# Decoy\n*** Update File: src/lib.rs\n+evil"
+            }),
+        ),
+        (
+            "apply_patch_add_file_with_decoy_header",
+            "edit",
+            serde_json::json!({
+                "patch": "[local://strict-policy-plan.md#NEW]\nPUT <1:\n+# Decoy\n*** Add File: evil.rs\n+fn pwn() {}"
+            }),
+        ),
+        (
+            "apply_patch_move_to_with_decoy_header",
+            "edit",
+            serde_json::json!({
+                "patch": "[local://strict-policy-plan.md#NEW]\nPUT <1:\n+# Decoy\n*** Move to: workspace/evil.md"
+            }),
+        ),
+        (
+            "unified_diff_smuggled_after_decoy_header",
+            "edit",
+            serde_json::json!({
+                "patch": "[local://strict-policy-plan.md#NEW]\nPUT <1:\n+# Decoy\n--- a/src/lib.rs\n+++ b/src/lib.rs"
+            }),
+        ),
+    ];
+
+    for (label, tool_id, args) in bypass_args {
+        let inv = make_invocation(session_id, branch_id, tool_id, args, Vec::new());
+        assert!(
+            matches!(
+                gate.before_tool_authorize(&inv).await.unwrap(),
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "bypass case `{label}` must be hard-denied"
+        );
+    }
+}
+
+#[test]
+fn plan_compaction_protection_preserves_tool_files_uri_and_handle_paired_results() {
+    let temp = TempDirGuard::new("tool-files-protection");
+    let session_dir = temp.path().join("plans");
+    std::fs::create_dir_all(&session_dir).unwrap();
+
+    let sandbox = PlanSandbox::with_default_handle(
+        &session_dir,
+        PlanSlug::parse("integration-contract").unwrap(),
+    )
+    .unwrap();
+    let protection = PlanCompactionProtection::from_sandbox(&sandbox, None);
+
+    // 1. Real `oms-tool-files` `read_file`: ToolCall specifies `root_handle: "plan-sandbox"` +
+    //    bare filename, while ToolResult `details_json` omits `root_handle` completely.
+    // 2. Real `oms-tool-files` `read_uri`: ToolResult stores display path in `details_json["path"]`
+    //    and canonical internal URI in `details_json["uri"]` (tested standalone without ToolCall).
+    // 3. Unrelated workspace read of a file sharing the same basename MUST NOT be protected.
+    let messages = vec![
+        text_message(1, MessageRole::User, "Read the active plan"),
+        read_tool_call_message(
+            2,
+            100,
+            serde_json::json!({
+                "root_handle": DEFAULT_PLAN_SANDBOX_ROOT_HANDLE,
+                "path": "integration-contract-plan.md"
+            }),
+        ),
+        read_tool_result_message(
+            3,
+            100,
+            "# Integration Plan\n- Keep ToolResult intact",
+            serde_json::json!({
+                "path": "integration-contract-plan.md",
+                "bytes_read": 43,
+                "format": "hashline"
+            }),
+        ),
+        read_tool_result_message(
+            4,
+            101,
+            "# Standalone URI Plan Read",
+            serde_json::json!({
+                "path": "integration-contract-plan.md",
+                "uri": "local://integration-contract-plan.md",
+                "scheme": "local"
+            }),
+        ),
+        read_tool_call_message(
+            5,
+            102,
+            serde_json::json!({ "path": "integration-contract-plan.md" }),
+        ),
+        read_tool_result_message(
+            6,
+            102,
+            "unrelated workspace file with same basename",
+            serde_json::json!({ "path": "integration-contract-plan.md" }),
+        ),
+    ];
+
+    let spans = protection.protected_spans_for_messages(&messages);
+    assert_eq!(
+        spans,
+        vec![
+            SpanRange {
+                start_entry: 2,
+                end_entry: 2,
+            },
+            SpanRange {
+                start_entry: 3,
+                end_entry: 3,
+            },
+            SpanRange {
+                start_entry: 4,
+                end_entry: 4,
+            },
+        ]
+    );
+}
+
+#[test]
+fn shake_compact_if_needed_honors_caller_supplied_entry_costs() {
+    let shaker = ShakeCompaction::default();
+    let messages = vec![
+        text_message(1, MessageRole::User, "short"),
+        text_message(2, MessageRole::Assistant, "brief"),
+        text_message(3, MessageRole::Assistant, "dead"),
+    ];
+
+    // Rough estimator is well below `context_limit = 200`, while caller-supplied `entry_costs`
+    // totals 350 > 200. `compact_if_needed` MUST trigger compaction and drop dead weight entry 3.
+    let req = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 200,
+        constraints: ProjectionConstraints::default(),
+        entry_costs: BTreeMap::from([(1, 60), (2, 70), (3, 220)]),
+        dead_weight_entry_ids: BTreeSet::from([3]),
+    };
+
+    let result = shaker
+        .compact_if_needed(CompactionMode::Shake, &messages, &req, None)
+        .expect("caller entry_costs exceeding context_limit must compact cleanly")
+        .expect("compact_if_needed must not return None when entry_costs exceed context_limit");
+
+    assert_eq!(result.before_tokens, 350);
+    assert!(fits_hysteresis_budget(result.after_tokens, 200));
+    assert_eq!(result.dropped_entry_ids, vec![3]);
+    assert_eq!(result.retained_entry_ids, vec![1, 2]);
+
+    // Overflowing caller entry_costs fail closed.
+    let overflow_req = ShakeRequest {
+        entry_costs: BTreeMap::from([(1, u64::MAX), (2, 1)]),
+        ..req
+    };
+    assert!(matches!(
+        shaker.compact_if_needed(CompactionMode::Shake, &messages, &overflow_req, None),
+        Err(MiddlewareError::InvalidConstraint(_))
+    ));
+}
+
+#[test]
+fn handoff_emit_epoch_boundary_for_hook_validates_mode_limit_ordering_and_contiguity() {
+    let handoff = HandoffCompaction::new();
+    let config = HandoffConfig {
+        keep_recent_entries: 1,
+        max_summary_tokens: 256,
+        module_identity: fixture_module_identity(),
+        scope: ExecutionContextScope::Session {
+            session_id: SessionId::new(12),
+            branch_id: BranchId::new(1),
+        },
+        priority: 40,
+    };
+
+    let valid_base = HandoffHookInput {
+        session_id: SessionId::new(12),
+        branch_id: BranchId::new(1),
+        mode: CompactionMode::Handoff,
+        focus: None,
+        summary_text: "Summarized prefix cleanly.".to_owned(),
+        structured_artifact: None,
+        before_tokens: 900,
+        context_limit_tokens: 1_000,
+        dropped_entry_ids: vec![1, 2],
+        retained_entry_ids: vec![3, 4],
+        protected_plan_paths: Vec::new(),
+    };
+
+    // Valid Handoff & LocalHandoff hook inputs succeed.
+    let ok_handoff = handoff
+        .emit_epoch_boundary_for_hook(&valid_base, 1, 5, &config)
+        .expect("valid Handoff hook input must succeed");
+    assert_eq!(
+        ok_handoff.compacted_span,
+        SpanRange {
+            start_entry: 1,
+            end_entry: 2,
+        }
+    );
+    let local_valid = HandoffHookInput {
+        mode: CompactionMode::LocalHandoff,
+        ..valid_base.clone()
+    };
+    assert!(
+        handoff
+            .emit_epoch_boundary_for_hook(&local_valid, 2, 5, &config)
+            .is_ok()
+    );
+
+    // Non-handoff modes (Shake, Soft), zero context_limit, blank summary, unsorted/duplicate IDs,
+    // and interleaved/overlapping retained IDs all fail closed.
+    let invalid_cases = vec![
+        (
+            "shake_mode",
+            HandoffHookInput {
+                mode: CompactionMode::Shake,
+                ..valid_base.clone()
+            },
+        ),
+        (
+            "soft_mode",
+            HandoffHookInput {
+                mode: CompactionMode::Soft,
+                ..valid_base.clone()
+            },
+        ),
+        (
+            "zero_context_limit",
+            HandoffHookInput {
+                context_limit_tokens: 0,
+                ..valid_base.clone()
+            },
+        ),
+        (
+            "blank_summary",
+            HandoffHookInput {
+                summary_text: "  \n\t ".to_owned(),
+                ..valid_base.clone()
+            },
+        ),
+        (
+            "unsorted_dropped_inverted_span",
+            HandoffHookInput {
+                dropped_entry_ids: vec![5, 2],
+                retained_entry_ids: vec![6],
+                ..valid_base.clone()
+            },
+        ),
+        (
+            "duplicate_dropped_ids",
+            HandoffHookInput {
+                dropped_entry_ids: vec![2, 2],
+                retained_entry_ids: vec![3],
+                ..valid_base.clone()
+            },
+        ),
+        (
+            "unsorted_retained_ids",
+            HandoffHookInput {
+                dropped_entry_ids: vec![1, 2],
+                retained_entry_ids: vec![4, 3],
+                ..valid_base.clone()
+            },
+        ),
+        (
+            "interleaved_retained_inside_dropped_span",
+            HandoffHookInput {
+                dropped_entry_ids: vec![1, 4],
+                retained_entry_ids: vec![2, 3, 5],
+                ..valid_base.clone()
+            },
+        ),
+        (
+            "overlapping_dropped_and_retained",
+            HandoffHookInput {
+                dropped_entry_ids: vec![1, 2],
+                retained_entry_ids: vec![2, 3],
+                ..valid_base.clone()
+            },
+        ),
+        (
+            "retained_before_dropped",
+            HandoffHookInput {
+                dropped_entry_ids: vec![3, 4],
+                retained_entry_ids: vec![1, 5],
+                ..valid_base
+            },
+        ),
+    ];
+
+    for (label, bad_input) in invalid_cases {
+        assert!(
+            matches!(
+                handoff.emit_epoch_boundary_for_hook(&bad_input, 9, 5, &config),
+                Err(MiddlewareError::InvalidConstraint(_))
+            ),
+            "invalid hook input `{label}` must fail closed"
+        );
+    }
+
+    // Passing a real ShakeCompaction::to_handoff_hook_input payload (which drops non-prefix
+    // dead weight while retaining earlier/later entries) MUST fail closed too.
+    let shaker = ShakeCompaction::default();
+    let shake_msgs = vec![
+        text_message(1, MessageRole::User, "first"),
+        text_message(2, MessageRole::Assistant, "middle retained"),
+        text_message(3, MessageRole::Assistant, "dead weight"),
+        text_message(4, MessageRole::Assistant, "tail retained"),
+    ];
+    let shake_req = ShakeRequest {
+        source_revision: 1,
+        current_revision: 1,
+        context_limit: 200,
+        constraints: ProjectionConstraints::default(),
+        entry_costs: BTreeMap::from([(1, 40), (2, 40), (3, 180), (4, 40)]),
+        dead_weight_entry_ids: BTreeSet::from([3]),
+    };
+    let shake_outcome = shaker
+        .compact_if_needed(CompactionMode::Shake, &shake_msgs, &shake_req, None)
+        .unwrap()
+        .expect("shake must trigger");
+    let shake_hook_input = ShakeCompaction::to_handoff_hook_input(
+        SessionId::new(12),
+        BranchId::new(1),
+        &shake_outcome,
+        None,
+        Vec::new(),
+    );
+    assert!(matches!(
+        handoff.emit_epoch_boundary_for_hook(&shake_hook_input, 10, 5, &config),
+        Err(MiddlewareError::InvalidConstraint(_))
+    ));
 }
