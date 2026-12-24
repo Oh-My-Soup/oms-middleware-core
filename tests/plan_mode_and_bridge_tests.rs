@@ -2689,6 +2689,154 @@ async fn plan_sandbox_rejects_namespaced_destructive_tools_apply_patch_directive
     }
 }
 
+#[tokio::test]
+async fn plan_sandbox_rejects_hashline_bare_cr_smuggling_control_chars_and_invalid_header_tags() {
+    let temp = TempDirGuard::new("hashline-cr-smuggling");
+    let session_dir = temp.path().join("session-plans");
+    std::fs::create_dir_all(&session_dir).unwrap();
+
+    let session_id = SessionId::new(34);
+    let branch_id = BranchId::new(2);
+    let slug = PlanSlug::parse("strict-hashline").unwrap();
+    let sandbox = PlanSandbox::with_default_handle(&session_dir, slug).unwrap();
+
+    let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox: sandbox.clone(),
+        previous_mode: AgentMode::Normal,
+        entered_at_unix_ms: 1_700_000_065_000,
+        current_model: None,
+        resolved_plan_model: None,
+        is_streaming: false,
+    })
+    .unwrap();
+
+    // Legitimate CRLF (`\r\n`) and tabbed payload lines targeting only the active plan file succeed.
+    let crlf_patch = make_invocation(
+        session_id,
+        branch_id,
+        "edit",
+        serde_json::json!({
+            "patch": "[local://strict-hashline-plan.md#NEW]\r\nPUT <1:\r\n+# Plan\r\n+\t- step\r\n"
+        }),
+        Vec::new(),
+    );
+    assert_eq!(
+        gate.before_tool_authorize(&crlf_patch).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // Every bare-CR smuggling vector, non-LF/CRLF control or Unicode line separator, and
+    // malformed `#TAG` suffix MUST fail closed with a hard denial.
+    let smuggling_patches: Vec<(&str, &str)> = vec![
+        (
+            "bare_cr_smuggled_workspace_section_in_payload",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Decoy\r[Cargo.toml#NEW]\rPUT <1:\r+pwned",
+        ),
+        (
+            "bare_cr_smuggled_rem_in_payload",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Decoy\rREM Cargo.toml",
+        ),
+        (
+            "bare_cr_smuggled_apply_patch_delete_in_payload",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Decoy\r*** Delete File: Cargo.toml",
+        ),
+        (
+            "bare_cr_smuggled_rem_inside_header_tag",
+            "[local://strict-hashline-plan.md#NEW\rREM Cargo.toml]",
+        ),
+        (
+            "bare_cr_before_crlf_sequence",
+            "[local://strict-hashline-plan.md#NEW]\r\r\nPUT <1:\r\n+# Plan",
+        ),
+        (
+            "trailing_bare_cr_at_eof",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Plan\r",
+        ),
+        (
+            "unicode_line_separator_smuggling",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Decoy\u{2028}[Cargo.toml#NEW]\u{2028}PUT <1:\u{2028}+pwned",
+        ),
+        (
+            "unicode_paragraph_separator_smuggling",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Decoy\u{2029}REM Cargo.toml",
+        ),
+        (
+            "unicode_nel_smuggling",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Decoy\u{0085}REM Cargo.toml",
+        ),
+        (
+            "vertical_tab_control_char_in_payload",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Decoy\x0bREM Cargo.toml",
+        ),
+        (
+            "form_feed_control_char_in_payload",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Decoy\x0cREM Cargo.toml",
+        ),
+        (
+            "nul_byte_in_payload",
+            "[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Decoy\0",
+        ),
+        (
+            "whitespace_inside_header_tag",
+            "[local://strict-hashline-plan.md#NEW REM Cargo.toml]\nPUT <1:\n+# Plan",
+        ),
+        (
+            "tab_inside_header_tag",
+            "[local://strict-hashline-plan.md#NEW\tREM]\nPUT <1:\n+# Plan",
+        ),
+        (
+            "unicode_nbsp_inside_header_tag",
+            "[local://strict-hashline-plan.md#NEW\u{00A0}REM]\nPUT <1:\n+# Plan",
+        ),
+        (
+            "empty_header_tag",
+            "[local://strict-hashline-plan.md#]\nPUT <1:\n+# Plan",
+        ),
+        (
+            "bom_inside_header_tag",
+            "[local://strict-hashline-plan.md#NEW\u{FEFF}]\nPUT <1:\n+# Plan",
+        ),
+        (
+            "path_delimiter_inside_header_tag",
+            "[local://strict-hashline-plan.md#NEW/Cargo.toml]\nPUT <1:\n+# Plan",
+        ),
+        (
+            "leading_utf8_bom_before_section_header",
+            "\u{FEFF}[local://strict-hashline-plan.md#NEW]\nPUT <1:\n+# Plan",
+        ),
+    ];
+
+    for (label, patch_text) in smuggling_patches {
+        let inv = make_invocation(
+            session_id,
+            branch_id,
+            "edit",
+            serde_json::json!({ "patch": patch_text }),
+            Vec::new(),
+        );
+        assert!(
+            matches!(
+                gate.before_tool_authorize(&inv).await.unwrap(),
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "smuggling/malformed patch case `{label}` must be hard-denied"
+        );
+        assert!(
+            matches!(
+                sandbox.permits_write_invocation(&inv),
+                Err(MiddlewareError::PlanSandboxViolation { .. })
+            ),
+            "PlanSandbox::permits_write_invocation must reject `{label}`"
+        );
+    }
+}
+
 #[test]
 fn plan_compaction_protection_preserves_tool_files_uri_and_handle_paired_results() {
     let temp = TempDirGuard::new("tool-files-protection");

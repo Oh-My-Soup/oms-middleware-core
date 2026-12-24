@@ -269,6 +269,13 @@ pub(super) fn verify_granted_capabilities(
 /// payload lines) and extract every target path.
 ///
 /// Fails closed (`CS-34`) on:
+/// - bare carriage-return (`\r` not immediately followed by `\n`) line breaks, which OMS's
+///   Hashline normalizer converts into `\n` and could otherwise smuggle directives inside `+`
+///   payload lines or header tags;
+/// - disallowed control characters (`NUL`, `VT`, `FF`, C0/C1 controls other than `\t`/`\n`/`\r\n`)
+///   and Unicode line/paragraph separators (`U+2028`, `U+2029`);
+/// - malformed `[PATH#TAG]` headers or invalid `#TAG` suffixes (empty, whitespace, control
+///   characters, or non-identifier characters);
 /// - `REM`, `MV`, and any other destructive patch commands;
 /// - `apply_patch`-style `*** ...` directives (`*** Begin Patch`, `*** End Patch`,
 ///   `*** Delete File:`, `*** Update File:`, `*** Add File:`, `*** Move to:`, `*** Abort`);
@@ -278,6 +285,22 @@ pub(super) fn verify_granted_capabilities(
 pub(super) fn extract_hashline_patch_targets(
     patch_text: &str,
 ) -> Result<Vec<String>, MiddlewareError> {
+    if contains_bare_cr(patch_text) {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: "patch".to_owned(),
+            reason: "bare carriage-return (`\\r`) line breaks are forbidden in Plan Mode patches"
+                .to_owned(),
+        });
+    }
+    if contains_forbidden_patch_control_char(patch_text) {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: "patch".to_owned(),
+            reason:
+                "control characters and non-LF/CRLF line separators are forbidden in Plan Mode patches"
+                    .to_owned(),
+        });
+    }
+
     let mut targets = Vec::new();
     let mut in_section = false;
     let mut in_payload = false;
@@ -314,9 +337,18 @@ pub(super) fn extract_hashline_patch_targets(
                     reason: "malformed nested brackets in patch section header".to_owned(),
                 });
             }
-            let raw_path = inside
-                .rsplit_once('#')
-                .map_or(inside, |(path_part, _tag)| path_part);
+            let raw_path = match inside.rsplit_once('#') {
+                Some((path_part, tag)) => {
+                    if !is_valid_hashline_tag(tag) {
+                        return Err(MiddlewareError::PlanSandboxViolation {
+                            target: trimmed.to_owned(),
+                            reason: "invalid `#TAG` suffix in patch section header (must be non-empty ASCII alphanumeric, `_`, or `-` with no whitespace or control characters)".to_owned(),
+                        });
+                    }
+                    path_part
+                }
+                None => inside,
+            };
             let unquoted = raw_path
                 .strip_prefix('"')
                 .and_then(|rest| rest.strip_suffix('"'))
@@ -409,4 +441,30 @@ fn is_valid_hashline_edit_command(trimmed: &str, upper_head: Option<&str>) -> bo
                     b':' | b'<' | b'>' | b'.' | b',' | b'-' | b' ' | b'\t' | b'_'
                 )
         })
+}
+
+/// Returns `true` if `text` contains any `\r` byte not immediately followed by `\n`.
+fn contains_bare_cr(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().any(|(idx, &byte)| {
+        byte == b'\r' && idx.checked_add(1).and_then(|next| bytes.get(next)) != Some(&b'\n')
+    })
+}
+
+/// Returns `true` if `text` contains any control character other than `\n`, `\r`, or `\t`,
+/// or a Unicode line/paragraph separator (`U+2028` / `U+2029`).
+fn contains_forbidden_patch_control_char(text: &str) -> bool {
+    text.chars().any(|ch| {
+        (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+            || matches!(ch, '\u{2028}' | '\u{2029}')
+    })
+}
+
+/// Validates a `[PATH#TAG]` suffix fail-closed: non-empty ASCII alphanumeric, `_`, or `-`
+/// (rejecting empty tags, whitespace, control characters, quotes, and path/directive delimiters).
+fn is_valid_hashline_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
