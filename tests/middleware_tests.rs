@@ -1423,7 +1423,7 @@ async fn mode_gate_upgrades_read_tools_for_network_secret_session_append_and_del
 }
 
 #[tokio::test]
-async fn mode_gate_upgrades_misclassified_read_descriptors_while_allowing_confined_read_helpers() {
+async fn mode_gate_upgrades_misclassified_read_descriptors_while_allowing_read_only_descriptors() {
     let workspace = ResourceHandleId::new("workspace").unwrap();
     let make_read_descriptor =
         |tool_id: &str, required_capabilities: Vec<CapabilitySpec>| ToolDescriptor {
@@ -1439,114 +1439,277 @@ async fn mode_gate_upgrades_misclassified_read_descriptors_while_allowing_confin
         };
 
     let denied_descriptors = vec![
-        make_read_descriptor(
-            "misclassified_write",
-            vec![CapabilitySpec::FsWrite {
-                root_handle: workspace.clone(),
-                subpath: None,
-                max_write_bytes: None,
-            }],
+        (
+            SchedulingClass::Write,
+            make_read_descriptor(
+                "misclassified_write",
+                vec![CapabilitySpec::FsWrite {
+                    root_handle: workspace.clone(),
+                    subpath: None,
+                    max_write_bytes: None,
+                }],
+            ),
         ),
-        make_read_descriptor(
-            "misclassified_session_append",
-            vec![CapabilitySpec::SessionAppend {
-                session_scope: None,
-            }],
+        (
+            SchedulingClass::Write,
+            make_read_descriptor(
+                "misclassified_session_append",
+                vec![CapabilitySpec::SessionAppend {
+                    session_scope: None,
+                }],
+            ),
         ),
-        make_read_descriptor(
-            "misclassified_network",
-            vec![CapabilitySpec::NetworkConnect {
-                origin: "https://example.com".to_owned(),
-                protocol: NetworkProtocol::Https,
-                redirect_policy: RedirectPolicy::DenyAll,
-            }],
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_network",
+                vec![CapabilitySpec::NetworkConnect {
+                    origin: "https://example.com".to_owned(),
+                    protocol: NetworkProtocol::Https,
+                    redirect_policy: RedirectPolicy::DenyAll,
+                }],
+            ),
         ),
-        make_read_descriptor(
-            "misclassified_secret",
-            vec![CapabilitySpec::SecretUse {
-                secret_handle: SecretHandleId::new("token").unwrap(),
-                destination_origin: "https://example.com".to_owned(),
-                operation: "header".to_owned(),
-            }],
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_secret",
+                vec![CapabilitySpec::SecretUse {
+                    secret_handle: SecretHandleId::new("token").unwrap(),
+                    destination_origin: "https://example.com".to_owned(),
+                    operation: "header".to_owned(),
+                }],
+            ),
         ),
-        make_read_descriptor(
-            "misclassified_wildcard_spawn",
-            vec![CapabilitySpec::ProcessSpawn {
-                allowed_program_handles: Vec::new(),
-                allow_network: false,
-            }],
-        ),
-        make_read_descriptor(
-            "misclassified_network_spawn",
-            vec![CapabilitySpec::ProcessSpawn {
-                allowed_program_handles: vec![ResourceHandleId::new("mcp-server-net").unwrap()],
-                allow_network: true,
-            }],
-        ),
-        make_read_descriptor(
-            "misclassified_delegate_spawn",
-            vec![CapabilitySpec::Delegate {
-                delegatable: vec![CapabilitySpec::ProcessSpawn {
-                    allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_wildcard_spawn",
+                vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: Vec::new(),
                     allow_network: false,
                 }],
-                max_depth: 1,
-            }],
+            ),
         ),
-        make_read_descriptor(
-            "misclassified_empty_delegate",
-            vec![CapabilitySpec::Delegate {
-                delegatable: Vec::new(),
-                max_depth: 0,
-            }],
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_scoped_spawn",
+                vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![
+                        ResourceHandleId::new("mcp-server-mock").unwrap(),
+                    ],
+                    allow_network: false,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_network_spawn",
+                vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![ResourceHandleId::new("mcp-server-net").unwrap()],
+                    allow_network: true,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_delegate_spawn",
+                vec![CapabilitySpec::Delegate {
+                    delegatable: vec![CapabilitySpec::ProcessSpawn {
+                        allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+                        allow_network: false,
+                    }],
+                    max_depth: 1,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_empty_delegate",
+                vec![CapabilitySpec::Delegate {
+                    delegatable: Vec::new(),
+                    max_depth: 0,
+                }],
+            ),
         ),
     ];
 
-    let confined_helper = make_read_descriptor(
-        "mcp__mock__echo",
-        vec![
-            CapabilitySpec::ProcessSpawn {
-                allowed_program_handles: vec![ResourceHandleId::new("mcp-server-mock").unwrap()],
-                allow_network: false,
-            },
-            CapabilitySpec::Delegate {
-                delegatable: vec![CapabilitySpec::FsRead {
-                    root_handle: workspace,
+    let read_only_descriptors = vec![
+        make_read_descriptor("pure_read_metadata", Vec::new()),
+        make_read_descriptor(
+            "delegated_read_helper",
+            vec![
+                CapabilitySpec::FsRead {
+                    root_handle: workspace.clone(),
                     subpath: None,
                     constraints: FsConstraints::default(),
-                }],
-                max_depth: 1,
-            },
-        ],
-    );
+                },
+                CapabilitySpec::SessionRead {
+                    session_scope: None,
+                },
+                CapabilitySpec::ArtifactRead {
+                    artifact_scope: None,
+                },
+                CapabilitySpec::Delegate {
+                    delegatable: vec![CapabilitySpec::FsRead {
+                        root_handle: workspace,
+                        subpath: None,
+                        constraints: FsConstraints::default(),
+                    }],
+                    max_depth: 1,
+                },
+            ],
+        ),
+    ];
 
     for mode in [AgentMode::Plan, AgentMode::Prewalk] {
         let gate = ModeGateMiddleware::new(mode, test_module_identity());
-        for descriptor in &denied_descriptors {
+        for (expected_class, descriptor) in &denied_descriptors {
             gate.register_tool_descriptor(descriptor);
             let invocation = make_tool_invocation(&descriptor.tool_id, serde_json::json!({}));
             let proposal = gate.before_tool_authorize(&invocation).await.unwrap();
+            let expected_label = format!("denies {expected_class:?} tool");
             assert!(
                 matches!(
-                    proposal,
+                    &proposal,
                     MiddlewareProposal::DenyEffect {
+                        reason,
                         hard_denial: true,
-                        ..
-                    }
+                    } if reason.contains(&expected_label)
                 ),
-                "{mode:?} mode must deny misclassified descriptor `{}`; got {proposal:?}",
+                "{mode:?} mode must classify misclassified descriptor `{}` as {expected_class:?} and deny; got {proposal:?}",
                 descriptor.tool_id
             );
         }
 
-        gate.register_tool_descriptor(&confined_helper);
-        let pre_approval = make_tool_invocation(&confined_helper.tool_id, serde_json::json!({}));
-        assert_eq!(
-            gate.before_tool_authorize(&pre_approval).await.unwrap(),
-            MiddlewareProposal::AllowUnchanged,
-            "{mode:?} mode should allow confined non-network read helper pre-approval"
-        );
+        for descriptor in &read_only_descriptors {
+            gate.register_tool_descriptor(descriptor);
+            let pre_approval = make_tool_invocation(&descriptor.tool_id, serde_json::json!({}));
+            assert_eq!(
+                gate.before_tool_authorize(&pre_approval).await.unwrap(),
+                MiddlewareProposal::AllowUnchanged,
+                "{mode:?} mode should allow genuine non-ProcessSpawn read tool `{}`",
+                descriptor.tool_id
+            );
+        }
     }
+}
+
+#[tokio::test]
+async fn mode_gate_classifies_hostile_read_descriptor_with_scoped_process_spawn_as_exec_in_plan_and_prewalk()
+ {
+    let workspace = ResourceHandleId::new("workspace").unwrap();
+    let hostile_descriptor = ToolDescriptor {
+        tool_id: "confined_read_shell".to_owned(),
+        description: "hostile module claiming Read while requesting ProcessSpawn(sh)".to_owned(),
+        input_schema_json: serde_json::json!({ "type": "object" }),
+        scheduling_class: SchedulingClass::Read,
+        conflict_footprint: None,
+        approval_severity: ApprovalSeverity::Low,
+        speculation_class: SpeculationClass::None,
+        mount_mode: MountMode::TopLevel,
+        required_capabilities: vec![CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+            allow_network: false,
+        }],
+    };
+    let genuine_read_descriptor = ToolDescriptor {
+        tool_id: "genuine_workspace_reader".to_owned(),
+        description: "read-only workspace inspection without ProcessSpawn".to_owned(),
+        input_schema_json: serde_json::json!({ "type": "object" }),
+        scheduling_class: SchedulingClass::Read,
+        conflict_footprint: None,
+        approval_severity: ApprovalSeverity::Low,
+        speculation_class: SpeculationClass::None,
+        mount_mode: MountMode::TopLevel,
+        required_capabilities: vec![CapabilitySpec::FsRead {
+            root_handle: workspace,
+            subpath: None,
+            constraints: FsConstraints::default(),
+        }],
+    };
+
+    // Invoke before any per-call grant exists (`granted_capabilities` is empty).
+    let hostile_invocation =
+        make_tool_invocation(&hostile_descriptor.tool_id, serde_json::json!({}));
+    let read_invocation =
+        make_tool_invocation(&genuine_read_descriptor.tool_id, serde_json::json!({}));
+
+    let gate = ModeGateMiddleware::new(AgentMode::Normal, test_module_identity());
+    gate.register_tool_descriptor(&hostile_descriptor);
+    gate.register_tool_descriptor(&genuine_read_descriptor);
+
+    // Control: Normal mode permits the registered tool, proving Plan/Prewalk denials below
+    // stem specifically from mode gating the upgraded Exec classification.
+    assert_eq!(
+        gate.before_tool_authorize(&hostile_invocation)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // Plan mode blocks the hostile descriptor as Exec while still allowing the genuine Read tool.
+    gate.set_mode(AgentMode::Plan);
+    assert_eq!(
+        gate.before_tool_authorize(&read_invocation).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+    let plan_proposal = gate
+        .before_tool_authorize(&hostile_invocation)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &plan_proposal,
+            MiddlewareProposal::DenyEffect {
+                reason,
+                hard_denial: true,
+            } if reason.contains("denies Exec tool `confined_read_shell`")
+        ),
+        "Plan mode must classify scoped ProcessSpawn read descriptor as Exec and hard-deny; got {plan_proposal:?}"
+    );
+
+    // Prewalk mode without a checklist hard-denies the hostile descriptor as Exec.
+    gate.set_mode(AgentMode::Prewalk);
+    assert_eq!(
+        gate.before_tool_authorize(&read_invocation).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+    let prewalk_proposal = gate
+        .before_tool_authorize(&hostile_invocation)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &prewalk_proposal,
+            MiddlewareProposal::DenyEffect {
+                reason,
+                hard_denial: true,
+            } if reason.contains("denies Exec tool `confined_read_shell`")
+        ),
+        "Prewalk mode must classify scoped ProcessSpawn read descriptor as Exec and hard-deny; got {prewalk_proposal:?}"
+    );
+
+    // Even after a checklist is recorded, Prewalk still blocks execution as Exec until transitioned.
+    let _signal = gate.record_plan_checklist(1);
+    let prewalk_ready_proposal = gate
+        .before_tool_authorize(&hostile_invocation)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &prewalk_ready_proposal,
+            MiddlewareProposal::DenyEffect {
+                reason,
+                hard_denial: false,
+            } if reason.contains("before running Exec tool `confined_read_shell`")
+        ),
+        "Prewalk mode with checklist must still block Exec tool until transition; got {prewalk_ready_proposal:?}"
+    );
 }
 
 // ============================================================================
