@@ -1,4 +1,4 @@
-//! Decoupled Board Turf Write-Guard adapter (`[P1-09]`).
+//! Decoupled Board Turf Write-Guard adapter.
 //!
 //! Defines the zero-bloat [`TurfWriteGuardHook`] trait and [`BoardWriteGuardMiddleware`]
 //! wrapper inside `oms-middleware-core` so `oms-middleware-core` takes ZERO Cargo dependency

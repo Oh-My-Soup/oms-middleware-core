@@ -1105,16 +1105,17 @@ async fn goal_tool_and_guided_goal_manage_milestones_blockers_checkpoints_and_co
     );
 
     // Guided goal interview -> draft -> revision -> confirmation activates controller!
-    let mut guided = GuidedGoalSession::start_interview(Some("Implement P1 parity"), 100);
+    let mut guided =
+        GuidedGoalSession::start_interview(Some("Implement guided goal workflow"), 100);
     assert_eq!(guided.phase, GuidedGoalPhase::Interviewing);
     assert!(
         guided
             .render_interview_prompt()
-            .contains("Implement P1 parity")
+            .contains("Implement guided goal workflow")
     );
 
     let draft = GuidedGoalDraft {
-        objective: "Ship Wave 2 middleware parity".to_owned(),
+        objective: "Ship middleware behavior suite".to_owned(),
         acceptance_criteria: vec!["clippy clean".to_owned(), "tests green".to_owned()],
         suggested_budget: GoalBudgetConfig {
             max_tokens: Some(50_000),

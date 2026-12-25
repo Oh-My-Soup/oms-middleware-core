@@ -1,5 +1,5 @@
 //! Loop Mode controller (`LoopController`) for `/loop [count|duration] [--while|--until '<cmd>']`
-//! with bounded iterations, wall-clock guard, and pluggable condition evaluator (`[P1-07]`).
+//! with bounded iterations, wall-clock guard, and pluggable condition evaluator.
 //!
 //! Faithful to `oh-my-soup`'s `modes/loop-limit.ts` and `modes/loop-condition.ts`:
 //! - Exit status `0` = condition true (`--while` continues, `--until` halts cleanly).
@@ -533,7 +533,7 @@ impl LoopController {
         now_unix_ms: u64,
         evaluator: Option<&dyn LoopConditionEvaluator>,
     ) -> LoopStepDecision {
-        // Phase 1: check budget/wall-clock limits BEFORE running any condition command.
+        // Step 1: check budget/wall-clock limits BEFORE running any condition command.
         let condition_to_eval = {
             let Ok(mut guard) = self.state.write() else {
                 return LoopStepDecision::Stop {
@@ -548,7 +548,7 @@ impl LoopController {
             guard.config.condition.clone()
         };
 
-        // Phase 2: evaluate optional `--while` / `--until` condition without holding lock.
+        // Step 2: evaluate optional `--while` / `--until` condition without holding lock.
         if let Some(spec) = condition_to_eval {
             let Some(eval) = evaluator else {
                 let reason = LoopStopReason::ConditionError {
@@ -593,7 +593,7 @@ impl LoopController {
             }
         }
 
-        // Phase 3: re-verify active state AND hard iteration/duration bounds atomically
+        // Step 3: re-verify active state AND hard iteration/duration bounds atomically
         // before committing the iteration counter (TOCTOU-free across concurrent callers).
         let Ok(mut guard) = self.state.write() else {
             return LoopStepDecision::Stop {

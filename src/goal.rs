@@ -1,6 +1,6 @@
 //! Autonomous Goal Mode controller (`GoalController`), progress evaluator with no-progress
 //! circuit breaker, [`GoalTool`], hard token/wall-clock/USD budgets, and `/guided-goal`
-//! checkpoint sessions (`AgentMode::Goal`, `[P1-07]`).
+//! checkpoint sessions (`AgentMode::Goal`).
 
 mod budget;
 mod guided;

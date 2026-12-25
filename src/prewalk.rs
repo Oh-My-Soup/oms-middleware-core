@@ -1,7 +1,7 @@
 //! One-shot Prewalk controller (`PrewalkController`) coordinating:
 //! `read-only plan phase -> validated plan artifact -> automatic handoff to edit model`,
 //! including `plan-yolo` auto-approve policy and pluggable prewalk complexity classification
-//! (`AgentMode::Prewalk`, `[P1-07]`).
+//! (`AgentMode::Prewalk`).
 
 mod classifier;
 mod policy;

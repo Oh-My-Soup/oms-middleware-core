@@ -248,7 +248,7 @@ impl PlanModelTransition {
         }
     }
 
-    /// Apply this transition's target [`ModelRole`] onto a Wave 0 [`ModelRequestOptions`].
+    /// Apply this transition's target [`ModelRole`] onto [`ModelRequestOptions`].
     pub fn apply_to_request_options(&self, options: ModelRequestOptions) -> ModelRequestOptions {
         match self {
             Self::SwitchToPlanModel { target_role, .. } => {

@@ -1,6 +1,6 @@
 //! Comprehensive tests for the Plan Mode lifecycle state machine, exact-file plan sandbox
 //! write confinement, R16 trusted approval verification, model enter/exit restoration,
-//! autosave slug sanitization, approved-plan handoff, compaction protection, and Wave 0
+//! autosave slug sanitization, approved-plan handoff, compaction protection, and
 //! `HandoffCompaction` / `ShakeCompaction` bridge helpers.
 
 #![forbid(unsafe_code)]
@@ -1913,11 +1913,11 @@ fn plan_compaction_protection_preserves_active_plan_reads_across_shake_and_hando
 }
 
 // ============================================================================
-// 6. Wave 0 HandoffCompaction & ShakeCompaction Bridge Helpers
+// 6. HandoffCompaction & ShakeCompaction Bridge Helpers
 // ============================================================================
 
 #[test]
-fn handoff_wave_zero_bridge_supports_handoff_and_local_handoff_modes_and_hook_evaluation() {
+fn handoff_compaction_bridge_supports_handoff_and_local_handoff_modes_and_hook_evaluation() {
     assert!(HandoffCompaction::supports_mode(CompactionMode::Handoff));
     assert!(HandoffCompaction::supports_mode(
         CompactionMode::LocalHandoff
@@ -1936,7 +1936,11 @@ fn handoff_wave_zero_bridge_supports_handoff_and_local_handoff_modes_and_hook_ev
             serde_json::json!({ "path": "src/modes.rs" }),
         ),
         text_message(4, MessageRole::Assistant, "Drafted full state machine"),
-        text_message(5, MessageRole::User, "Proceed with Wave 0 bridge helpers"),
+        text_message(
+            5,
+            MessageRole::User,
+            "Proceed with compaction bridge helpers",
+        ),
     ];
     let config = HandoffConfig {
         keep_recent_entries: 1,
@@ -1968,9 +1972,11 @@ fn handoff_wave_zero_bridge_supports_handoff_and_local_handoff_modes_and_hook_ev
 
     // Offline LocalHandoff generates summary + structured JSON + CompactionEpochBoundary.
     let temp = TempDirGuard::new("local-handoff");
-    let sandbox =
-        PlanSandbox::with_default_handle(temp.path(), PlanSlug::parse("wave-one-plan").unwrap())
-            .unwrap();
+    let sandbox = PlanSandbox::with_default_handle(
+        temp.path(),
+        PlanSlug::parse("handoff-bridge-plan").unwrap(),
+    )
+    .unwrap();
     let protection = PlanCompactionProtection::from_sandbox(&sandbox, None);
 
     let local_result = handoff
@@ -2005,7 +2011,7 @@ fn handoff_wave_zero_bridge_supports_handoff_and_local_handoff_modes_and_hook_ev
         local_result
             .boundary
             .summary_text
-            .contains("local://wave-one-plan-plan.md")
+            .contains("local://handoff-bridge-plan-plan.md")
     );
     assert_eq!(local_result.structured_artifact["kind"], "local_handoff_v1");
     assert_eq!(local_result.structured_artifact["mode"], "local_handoff");
@@ -2054,7 +2060,7 @@ fn handoff_wave_zero_bridge_supports_handoff_and_local_handoff_modes_and_hook_ev
         context_limit_tokens: 4_096,
         summary_text: "Completed initial refactor.".to_owned(),
         structured_artifact: None,
-        protected_plan_paths: vec!["local://wave-one-plan-plan.md".to_owned()],
+        protected_plan_paths: vec!["local://handoff-bridge-plan-plan.md".to_owned()],
         ..zero_limit
     };
     let hook_outcome = handoff.evaluate_hook(&handoff_missing_metadata);
@@ -2065,7 +2071,7 @@ fn handoff_wave_zero_bridge_supports_handoff_and_local_handoff_modes_and_hook_ev
     else {
         panic!("expected ReplaceSummary, got {hook_outcome:?}");
     };
-    assert!(summary_text.contains("local://wave-one-plan-plan.md"));
+    assert!(summary_text.contains("local://handoff-bridge-plan-plan.md"));
     let artifact = structured_artifact.expect("structured artifact must be attached");
     assert_eq!(artifact["mode"], "handoff");
     assert_eq!(artifact["session_id"], 11);
@@ -2091,7 +2097,7 @@ fn handoff_wave_zero_bridge_supports_handoff_and_local_handoff_modes_and_hook_ev
 }
 
 #[test]
-fn shake_wave_zero_bridge_compacts_when_triggered_and_exports_hook_input() {
+fn shake_compaction_bridge_compacts_when_triggered_and_exports_hook_input() {
     assert!(ShakeCompaction::supports_mode(CompactionMode::Shake));
     assert!(!ShakeCompaction::supports_mode(CompactionMode::Handoff));
     assert!(!ShakeCompaction::supports_mode(

@@ -1,4 +1,4 @@
-//! Wave 0 compaction bridge helpers for [`ShakeCompaction`].
+//! Mode-aware compaction bridge helpers for [`ShakeCompaction`].
 //!
 //! Enables `oms-next` to wire [`ShakeCompaction`] directly into `CompactionMode::Shake`,
 //! [`PlanCompactionProtection`], and `oms-runtime::HandoffCompactionHook` with zero boilerplate.
@@ -74,7 +74,7 @@ impl ShakeCompaction {
         }
     }
 
-    /// High-level Wave 0 bridge helper: checks [`Self::should_compact`] against
+    /// High-level compaction bridge helper: checks [`Self::should_compact`] against
     /// `req.context_limit` and, when triggered, plans and applies an immutable
     /// [`CompactionOverlay`] with optional [`PlanCompactionProtection`].
     ///

@@ -68,7 +68,7 @@ pub enum HandoffHookOutcome {
     Abort { reason: String },
 }
 
-/// Borrowed request inputs for Wave 0 mode-aware handoff planning (`CompactionMode::Handoff`
+/// Borrowed request inputs for mode-aware handoff planning (`CompactionMode::Handoff`
 /// and `CompactionMode::LocalHandoff`).
 #[derive(Debug, Clone, Copy)]
 pub struct HandoffPlanRequest<'a> {
@@ -142,7 +142,7 @@ impl HandoffCompaction {
         Self
     }
 
-    /// Returns `true` for Wave 0 [`CompactionMode`]s handled by [`HandoffCompaction`]
+    /// Returns `true` for [`CompactionMode`]s handled by [`HandoffCompaction`]
     /// (`CompactionMode::Handoff` and `CompactionMode::LocalHandoff`).
     pub const fn supports_mode(mode: CompactionMode) -> bool {
         matches!(mode, CompactionMode::Handoff | CompactionMode::LocalHandoff)
@@ -191,7 +191,7 @@ impl HandoffCompaction {
         Ok(request)
     }
 
-    /// Evaluate a [`HandoffHookInput`] directly for Wave 1B `oms-runtime::HandoffCompactionHook`
+    /// Evaluate a [`HandoffHookInput`] directly for `oms-runtime::HandoffCompactionHook`
     /// integration with zero boilerplate.
     ///
     /// - Aborts fail-closed when `context_limit_tokens == 0` or `summary_text` is blank.

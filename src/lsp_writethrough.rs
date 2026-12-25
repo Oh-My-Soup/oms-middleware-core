@@ -1,4 +1,4 @@
-//! Decoupled Post-Edit LSP Writethrough adapter (`[P1-09]`).
+//! Decoupled Post-Edit LSP Writethrough adapter.
 //!
 //! Defines the zero-bloat [`PostEditDiagnosticsHook`] trait and [`LspWritethroughMiddleware`]
 //! wrapper inside `oms-middleware-core` so `oms-middleware-core` takes ZERO Cargo dependency

@@ -708,7 +708,7 @@ async fn prewalk_enforces_sandbox_write_policy_offline_provider_completeness_and
             .is_err()
     );
 
-    // 2. Armed plan-write confinement parity with Wave 1 PlanSandbox!
+    // 2. Armed plan-write confinement matching PlanSandbox!
     let prewalk = PrewalkController::new(
         fixture_module_identity(),
         PrewalkConfig {
@@ -2814,4 +2814,444 @@ async fn goal_controller_protects_terminal_goals_from_drop_and_pauses_wall_clock
         GoalContinuationDecision::Continue { .. }
     ));
     assert_eq!(budget_ctrl.current_goal().unwrap().elapsed_ms, 10_000);
+}
+
+// ============================================================================
+// TTSR Rust escaped double-quote char & byte literals (`'\"'`, `b'\"'`)
+// ============================================================================
+
+#[tokio::test]
+async fn ttsr_rust_escaped_double_quote_char_and_byte_literals_do_not_bypass_structural_deny_rules()
+{
+    let mut engine = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default());
+    engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-unsafe-block",
+            100,
+            vec![TtsrPatternKind::AstPattern {
+                pattern: "unsafe { $$$BODY }".to_owned(),
+                languages: vec!["rs".to_owned()],
+            }],
+            TtsrAction::DenyEffect {
+                reason: "unsafe blocks are forbidden".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+    engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-box-leak",
+            95,
+            vec![TtsrPatternKind::Structural {
+                pattern: "Box::leak($EXPR)".to_owned(),
+                languages: vec!["rs".to_owned()],
+            }],
+            TtsrAction::DenyEffect {
+                reason: "Box::leak is forbidden".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+
+    for bypass_attempt in [
+        r#"let ch = '\"'; unsafe { bad(); }"#,
+        r#"let byte = b'\"'; Box::leak(Box::new(1));"#,
+        r#"let ch = '\"'; let byte = b'\"'; unsafe { std::hint::unreachable_unchecked() }"#,
+        r#"let escaped = ['\"', '\'', '\\']; Box::leak(Box::new(escaped));"#,
+    ] {
+        let inv = make_invocation(
+            "edit_file",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "new_text": bypass_attempt
+            }),
+        );
+        let eval = engine.evaluate_invocation(&inv, &ExecutionContextScope::UserGlobal);
+        assert!(
+            !eval.input_truncated,
+            "snippet should not truncate: {bypass_attempt}"
+        );
+        assert!(
+            !eval.matched_rule_ids.is_empty(),
+            "escaped quote char/byte literal must not swallow trailing Rust tokens: {bypass_attempt}"
+        );
+        assert!(
+            matches!(
+                engine.before_tool_authorize(&inv).await.unwrap(),
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "before_tool_authorize must deny trailing forbidden code after escaped quote char/byte literal: {bypass_attempt}"
+        );
+
+        let stream_ctx = TtsrStreamContext::tool_call(
+            format!("stream-quote-{}", bypass_attempt.len()),
+            "edit_file",
+            vec!["src/lib.rs".to_owned()],
+            ExecutionContextScope::UserGlobal,
+            true,
+        );
+        let stream_decision = engine.ingest_stream_delta(bypass_attempt, &stream_ctx);
+        assert!(
+            stream_decision.proposals.iter().any(|prop| matches!(
+                prop,
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            )),
+            "stream delta must also deny snippet: {bypass_attempt}"
+        );
+    }
+
+    // Benign Rust code containing `'\"'` and `b'\"'` without forbidden tokens stays allowed.
+    let benign_inv = make_invocation(
+        "edit_file",
+        serde_json::json!({
+            "path": "src/lib.rs",
+            "new_text": r#"let ch = '\"'; let byte = b'\"'; let text = "unsafe { ok }";"#
+        }),
+    );
+    assert_eq!(
+        engine.before_tool_authorize(&benign_inv).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+}
+
+// ============================================================================
+// BoardWriteGuard unified diff timestamp strictness & rename/copy preservation
+// ============================================================================
+
+#[tokio::test]
+async fn board_write_guard_preserves_space_digit_paths_and_rejects_unified_diff_truncation_bypasses()
+ {
+    let hook = Arc::new(RecordingTurfHook {
+        requests: Mutex::new(Vec::new()),
+    });
+    let guard = BoardWriteGuardMiddleware::new(
+        fixture_module_identity(),
+        Arc::clone(&hook) as Arc<dyn TurfWriteGuardHook>,
+        BoardWriteGuardConfig::default(),
+    );
+
+    // Exploit 1: space+digit followed by traversal must NOT truncate to `src/ok`;
+    // preserves `file:protected/secret.rs` AND fails closed with `board:*`.
+    let traversal_diff_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "diff": "--- a/src/ok 1/../../protected/secret.rs\n+++ b/src/ok 1/../../protected/secret.rs\n@@ -1 +1 @@\n-old\n+new\n"
+        }),
+    );
+    let _ = guard
+        .before_tool_authorize(&traversal_diff_inv)
+        .await
+        .unwrap();
+    let traversal_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert!(
+        traversal_req
+            .target_scopes
+            .contains(&"file:protected/secret.rs".to_owned()),
+        "must preserve resolved protected target; got {:?}",
+        traversal_req.target_scopes
+    );
+    assert!(
+        traversal_req
+            .target_scopes
+            .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+        "ambiguous space-containing unquoted diff header must also trigger board:*; got {:?}",
+        traversal_req.target_scopes
+    );
+    assert!(
+        !traversal_req
+            .target_scopes
+            .contains(&"file:src/ok".to_owned()),
+        "must not truncate to decoy prefix file:src/ok; got {:?}",
+        traversal_req.target_scopes
+    );
+
+    // Exploit 2: `/dev/null` followed by non-timestamp traversal must NOT silently skip.
+    let dev_null_smuggle_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "path": "README.md",
+            "diff": "--- a/README.md\n+++ /dev/null 1/../../protected/secret.rs\n"
+        }),
+    );
+    let _ = guard
+        .before_tool_authorize(&dev_null_smuggle_inv)
+        .await
+        .unwrap();
+    let dev_null_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert!(
+        dev_null_req
+            .target_scopes
+            .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+        "smuggled /dev/null suffix must trigger board:* fallback; got {:?}",
+        dev_null_req.target_scopes
+    );
+    assert!(
+        dev_null_req
+            .target_scopes
+            .contains(&"file:/protected/secret.rs".to_owned()),
+        "smuggled /dev/null target must not be silently skipped; got {:?}",
+        dev_null_req.target_scopes
+    );
+
+    // Exploit 3a: locked paths with space+digit in unquoted unified diff are preserved (never
+    // truncated to `docs/release`) and fail closed with `board:*` when non-tab-terminated.
+    let space_digit_unquoted_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "diff": "--- a/docs/release 2.md\n+++ b/docs/release 2.md\n@@ -1 +1 @@\n-old\n+new\n"
+        }),
+    );
+    let _ = guard
+        .before_tool_authorize(&space_digit_unquoted_inv)
+        .await
+        .unwrap();
+    let space_digit_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert!(
+        space_digit_req
+            .target_scopes
+            .contains(&"file:docs/release 2.md".to_owned()),
+        "space+digit path must not truncate; got {:?}",
+        space_digit_req.target_scopes
+    );
+    assert!(
+        space_digit_req
+            .target_scopes
+            .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+        "unquoted non-tab space-containing diff header must fail closed; got {:?}",
+        space_digit_req.target_scopes
+    );
+    assert!(
+        !space_digit_req
+            .target_scopes
+            .contains(&"file:docs/release".to_owned()),
+        "must not truncate space+digit path to docs/release; got {:?}",
+        space_digit_req.target_scopes
+    );
+
+    // Real git diff trailing-tab and GNU diff tab-timestamp formats preserve space+digit paths
+    // cleanly without false-positive `board:*`.
+    for unambiguous_diff in [
+        "--- a/docs/release 2.md\t\n+++ b/docs/release 2.md\t\n",
+        "--- a/docs/release 2.md\t2026-04-12 10:20:30.123456789 +0000\n+++ b/docs/release 2.md\t2026-04-12 10:20:30.123456789 +0000\n",
+        "--- \"a/docs/release 2.md\" 2026-04-12 10:20:30 +0000\n+++ \"b/docs/release 2.md\" 2026-04-12 10:20:30 +0000\n",
+    ] {
+        let inv = make_invocation(
+            "apply_patch",
+            serde_json::json!({ "diff": unambiguous_diff }),
+        );
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            req.target_scopes,
+            vec!["file:docs/release 2.md".to_owned()],
+            "unambiguous diff header must extract exact space+digit path: {unambiguous_diff:?}"
+        );
+    }
+
+    // Exploit 3b: git rename/copy headers NEVER strip timestamps (even space+digit or ISO-like names).
+    let rename_copy_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "patch": "rename from docs/old 1.md\nrename to docs/report 2026.md\ncopy from docs/draft 2.md\ncopy to docs/archive 2026-04-12 10:20:30 +0000.md\n"
+        }),
+    );
+    let _ = guard.before_tool_authorize(&rename_copy_inv).await.unwrap();
+    let rename_copy_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        rename_copy_req.target_scopes,
+        vec![
+            "file:docs/archive 2026-04-12 10:20:30 +0000.md".to_owned(),
+            "file:docs/draft 2.md".to_owned(),
+            "file:docs/old 1.md".to_owned(),
+            "file:docs/report 2026.md".to_owned(),
+        ]
+    );
+
+    // Strict space-separated ISO and asctime timestamps on `---`/`+++` (including `/dev/null`)
+    // strip cleanly without triggering `board:*`.
+    for strict_ts_diff in [
+        "--- /dev/null 1970-01-01 00:00:00 +0000\n+++ b/src/clean.rs 2026-04-12 10:20:30.123456789 +0000\n",
+        "--- a/src/clean.rs 2026-04-12T10:20:30Z\n+++ b/src/clean.rs Sat Dec 25 04:24:22 2026\n",
+    ] {
+        let inv = make_invocation("apply_patch", serde_json::json!({ "diff": strict_ts_diff }));
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            req.target_scopes,
+            vec!["file:src/clean.rs".to_owned()],
+            "strict timestamp diff must strip cleanly: {strict_ts_diff:?}"
+        );
+    }
+
+    // Non-ISO trailing text, tab-smuggled traversal, and escaped/multi-quoted rename headers fail closed.
+    for fail_closed_payload in [
+        serde_json::json!({ "path": "README.md", "diff": "--- a/src/locked.rs (revision 42)\n+++ b/src/locked.rs (revision 42)\n" }),
+        serde_json::json!({ "path": "README.md", "diff": "--- a/README.md\n+++ /dev/null\t../../protected/secret.rs\n" }),
+        serde_json::json!({ "path": "README.md", "patch": "rename to \"src/secret\\056rs\"\n" }),
+        serde_json::json!({ "path": "README.md", "patch": "rename to \"src/a.rs\" \"src/b.rs\"\n" }),
+    ] {
+        let inv = make_invocation("apply_patch", fail_closed_payload.clone());
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert!(
+            req.target_scopes
+                .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+            "ambiguous or malformed header payload {fail_closed_payload} must trigger board:*; got {:?}",
+            req.target_scopes
+        );
+    }
+}
+
+// ============================================================================
+// BoardWriteGuard Hashline MV, whitespace-padded headers & escaped quoted paths
+// ============================================================================
+
+#[tokio::test]
+async fn board_write_guard_extracts_hashline_mv_and_whitespace_padded_headers_and_fails_closed_on_escapes()
+ {
+    let hook = Arc::new(RecordingTurfHook {
+        requests: Mutex::new(Vec::new()),
+    });
+    let guard = BoardWriteGuardMiddleware::new(
+        fixture_module_identity(),
+        Arc::clone(&hook) as Arc<dyn TurfWriteGuardHook>,
+        BoardWriteGuardConfig::default(),
+    );
+
+    // 1. Hashline `MV <dest>` and `MV "<dest>"` directives extract destination scopes.
+    let mv_unquoted_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "patch": "[src/unlocked.rs#1A2B]\nMV src/locked_secret.rs\n"
+        }),
+    );
+    let _ = guard.before_tool_authorize(&mv_unquoted_inv).await.unwrap();
+    let mv_unquoted_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        mv_unquoted_req.target_scopes,
+        vec![
+            "file:src/locked_secret.rs".to_owned(),
+            "file:src/unlocked.rs".to_owned(),
+        ]
+    );
+
+    let mv_quoted_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "patch": "[src/unlocked.rs#1A2B]\n  MV\t\"src/locked secret.rs\"  \n"
+        }),
+    );
+    let _ = guard.before_tool_authorize(&mv_quoted_inv).await.unwrap();
+    let mv_quoted_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        mv_quoted_req.target_scopes,
+        vec![
+            "file:src/locked secret.rs".to_owned(),
+            "file:src/unlocked.rs".to_owned(),
+        ]
+    );
+
+    // Literal `+MV ...` inside a PUT payload body is NOT a directive and must not pollute scopes.
+    let payload_mv_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "patch": "[src/unlocked.rs#1A2B]\nPUT <1:\n+MV src/not_a_move.rs\n+[src/not_a_header.rs#1A2B]\n"
+        }),
+    );
+    let _ = guard.before_tool_authorize(&payload_mv_inv).await.unwrap();
+    let payload_mv_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        payload_mv_req.target_scopes,
+        vec!["file:src/unlocked.rs".to_owned()]
+    );
+
+    // Malformed or backslash-escaped `MV` directives paired with a benign section fail closed.
+    for bad_mv_patch in [
+        "[src/unlocked.rs#1A2B]\nMV\n",
+        "[src/unlocked.rs#1A2B]\nMV \"src/locked\\\"secret.rs\"\n",
+        "[src/unlocked.rs#1A2B]\nMV \"src\\\\locked.rs\"\n",
+        "[src/unlocked.rs#1A2B]\nMV \"src/unterminated.rs\n",
+        "[src/unlocked.rs#1A2B]\nMV \"\"\n",
+        "[src/unlocked.rs#1A2B]\nMV src/a.rs src/b.rs\n",
+        "[src/unlocked.rs#1A2B]\nMV src/a.rs:\n",
+        "[src/unlocked.rs#1A2B]\nMV \"src/a.rs\" extra\n",
+    ] {
+        let inv = make_invocation("apply_patch", serde_json::json!({ "patch": bad_mv_patch }));
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert!(
+            req.target_scopes
+                .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+            "malformed/escaped MV patch `{bad_mv_patch:?}` must trigger board:*; got {:?}",
+            req.target_scopes
+        );
+    }
+
+    // 2. Whitespace-padded Hashline headers accepted by `oms-tool-edit` extract exact targets.
+    for padded_patch in [
+        "[src/decoy.rs#1A2B]\n [src/locked.rs #1A2B ]\nPUT 1.=1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n [src/locked.rs# 1A2B]\nPUT 1.=1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n\t[  src/locked.rs  #  NEW  ]  \nPUT <1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n [ \"src/locked.rs\" # 1A2B ]\nPUT 1.=1:\n+x\n",
+    ] {
+        let inv = make_invocation("apply_patch", serde_json::json!({ "patch": padded_patch }));
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert_eq!(
+            req.target_scopes,
+            vec![
+                "file:src/decoy.rs".to_owned(),
+                "file:src/locked.rs".to_owned()
+            ],
+            "whitespace-padded Hashline header must extract locked target: {padded_patch:?}"
+        );
+    }
+
+    // Quoted Hashline target containing brackets extracts cleanly.
+    let bracketed_quoted_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "patch": "[\"src/dir [1]/locked.rs\"#1A2B]\nPUT 1.=1:\n+x\n"
+        }),
+    );
+    let _ = guard
+        .before_tool_authorize(&bracketed_quoted_inv)
+        .await
+        .unwrap();
+    let bracketed_quoted_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        bracketed_quoted_req.target_scopes,
+        vec!["file:src/dir [1]/locked.rs".to_owned()]
+    );
+
+    // Leading-space malformed Hashline headers and backslash-escaped quoted targets fail closed.
+    for bad_hashline_patch in [
+        "[src/decoy.rs#1A2B]\n [src/locked.rs#bad tag]\nPUT 1.=1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n [src/locked.rs#1A2B\nPUT 1.=1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n [#1A2B]\nPUT 1.=1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n [\"src/locked.rs#1A2B]\nPUT 1.=1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n[\"src\\\\locked.rs\"#1A2B]\nPUT 1.=1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n[\"src/locked\\\"secret.rs\"#1A2B]\nPUT 1.=1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n[\"src/locked\\n.rs\"#1A2B]\nPUT 1.=1:\n+x\n",
+        "[src/decoy.rs#1A2B]\n [\"src/locked\\\\t.rs\" # 1A2B ]\nPUT 1.=1:\n+x\n",
+    ] {
+        let inv = make_invocation(
+            "apply_patch",
+            serde_json::json!({ "patch": bad_hashline_patch }),
+        );
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert!(
+            req.target_scopes
+                .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+            "malformed/escaped Hashline header `{bad_hashline_patch:?}` must trigger board:*; got {:?}",
+            req.target_scopes
+        );
+    }
 }

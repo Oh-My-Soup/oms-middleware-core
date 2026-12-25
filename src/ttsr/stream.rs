@@ -25,7 +25,7 @@ pub(super) struct CompiledTtsrRule {
     pub(super) spec: TtsrRuleSpec,
     pub(super) patterns: Vec<CompiledPattern>,
     pub(super) globs: Vec<TtsrGlobMatcher>,
-    /// `None` preserves Wave 1 legacy repeatable `add_rule` semantics; `Some(mode)` enforces
+    /// `None` preserves legacy repeatable `add_rule` semantics; `Some(mode)` enforces
     /// exact [`RepeatMode`] gating for rules registered via [`crate::TtsrRuleEngine::add_rule_spec`].
     pub(super) repeat_gate: Option<RepeatMode>,
 }

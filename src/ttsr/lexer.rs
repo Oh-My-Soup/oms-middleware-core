@@ -261,7 +261,7 @@ fn try_lex_char_literal(text: &str, bytes: &[u8], start: usize) -> Option<usize>
     let &first = bytes.get(after_open)?;
     if first == b'\\' {
         let esc = bytes.get(after_open.saturating_add(1)).copied()?;
-        if matches!(esc, b'\'' | b'\\') {
+        if matches!(esc, b'\'' | b'\\' | b'"') {
             let close_pos = after_open.saturating_add(2);
             return (bytes.get(close_pos) == Some(&b'\'')).then_some(close_pos.saturating_add(1));
         }

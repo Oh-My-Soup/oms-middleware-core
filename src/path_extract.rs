@@ -268,7 +268,7 @@ fn collect_patch_header_paths(
         let mut matched_rename_copy = false;
         for prefix in RENAME_COPY_PREFIXES {
             if let Some(rest) = line.strip_prefix(prefix) {
-                push_unified_diff_header(rest, "", out, state);
+                push_rename_copy_header(rest, out, state);
                 matched_rename_copy = true;
                 break;
             }
@@ -277,33 +277,113 @@ fn collect_patch_header_paths(
             continue;
         }
 
-        if let Some(inside) = trimmed
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
+        // Hashline `+` payload lines and unified-diff added lines never introduce headers or `MV`.
+        if line.starts_with('+') {
+            continue;
+        }
+
+        if trimmed == "MV" {
+            state.has_invalid_path = true;
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("MV ")
+            .or_else(|| trimmed.strip_prefix("MV\t"))
         {
-            if !inside.contains('[') && !inside.contains(']') {
-                if let Some((path_part, tag)) = inside.rsplit_once('#') {
-                    if is_valid_hashline_tag(tag) {
-                        if path_part.starts_with('"') == path_part.ends_with('"') {
-                            let unquoted = path_part
-                                .strip_prefix('"')
-                                .and_then(|rest| rest.strip_suffix('"'))
-                                .unwrap_or(path_part);
-                            push_candidate(unquoted, out, state, true);
-                        } else {
-                            state.has_invalid_path = true;
-                        }
-                    } else if line.starts_with('[') {
-                        state.has_invalid_path = true;
-                    }
-                }
-            } else if line.starts_with('[') && inside.contains('#') {
+            push_hashline_mv_destination(rest, out, state);
+            continue;
+        }
+
+        if trimmed.starts_with('[') {
+            push_hashline_header(trimmed, out, state);
+        }
+    }
+}
+
+fn push_hashline_header(trimmed: &str, out: &mut BTreeSet<String>, state: &mut ExtractState) {
+    let Some(raw_inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        if trimmed.contains('#') {
+            state.has_invalid_path = true;
+        }
+        return;
+    };
+
+    let inner = raw_inner.trim();
+    if inner.is_empty() {
+        return;
+    }
+
+    if let Some(after_open) = inner.strip_prefix('"') {
+        let Some((quoted_path, rest)) = after_open.split_once('"') else {
+            if inner.contains('#') {
                 state.has_invalid_path = true;
             }
-        } else if line.starts_with('[') && trimmed.contains('#') {
+            return;
+        };
+        let rest_trimmed = rest.trim();
+        if let Some(raw_tag) = rest_trimmed.strip_prefix('#') {
+            let tag = raw_tag.trim();
+            if quoted_path.is_empty() || quoted_path.contains('\\') || !is_valid_hashline_tag(tag) {
+                state.has_invalid_path = true;
+            } else {
+                push_candidate(quoted_path, out, state, true);
+            }
+        } else if inner.contains('#') {
+            state.has_invalid_path = true;
+        }
+        return;
+    }
+
+    if let Some((raw_path, raw_tag)) = inner.rsplit_once('#') {
+        let path_part = raw_path.trim();
+        let tag = raw_tag.trim();
+        if inner.contains('[') || inner.contains(']') {
+            state.has_invalid_path = true;
+            if !path_part.is_empty() && is_valid_hashline_tag(tag) {
+                push_candidate(path_part, out, state, true);
+            }
+            return;
+        }
+        if is_valid_hashline_tag(tag) && !path_part.ends_with('"') {
+            push_candidate(path_part, out, state, true);
+        } else {
             state.has_invalid_path = true;
         }
     }
+}
+
+fn push_hashline_mv_destination(
+    raw_after_mv: &str,
+    out: &mut BTreeSet<String>,
+    state: &mut ExtractState,
+) {
+    let trimmed = raw_after_mv.trim();
+    if trimmed.is_empty() {
+        state.has_invalid_path = true;
+        return;
+    }
+
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let Some((inner, trailing)) = after_open.split_once('"') else {
+            state.has_invalid_path = true;
+            return;
+        };
+        if inner.is_empty() || inner.contains('\\') || !trailing.trim().is_empty() {
+            state.has_invalid_path = true;
+            return;
+        }
+        push_candidate(inner, out, state, true);
+        return;
+    }
+
+    if trimmed.ends_with(':') || trimmed.contains('"') || trimmed.chars().any(char::is_whitespace) {
+        state.has_invalid_path = true;
+        return;
+    }
+    push_candidate(trimmed, out, state, true);
 }
 
 fn is_valid_hashline_tag(tag: &str) -> bool {
@@ -313,17 +393,12 @@ fn is_valid_hashline_tag(tag: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn push_unified_diff_header(
-    raw_after_marker: &str,
-    expected_side_prefix: &str,
+fn push_rename_copy_header(
+    raw_after_prefix: &str,
     out: &mut BTreeSet<String>,
     state: &mut ExtractState,
 ) {
-    let before_tab = raw_after_marker
-        .split('\t')
-        .next()
-        .unwrap_or(raw_after_marker);
-    let trimmed = before_tab.trim();
+    let trimmed = raw_after_prefix.trim();
     if trimmed.is_empty() {
         state.has_invalid_path = true;
         return;
@@ -334,7 +409,54 @@ fn push_unified_diff_header(
             state.has_invalid_path = true;
             return;
         };
+        if inner.is_empty() || inner.contains('\\') || inner.contains('"') {
+            state.has_invalid_path = true;
+            return;
+        }
+        push_candidate(inner, out, state, true);
+        return;
+    }
+
+    if trimmed.contains('"') {
+        state.has_invalid_path = true;
+        return;
+    }
+    push_candidate(trimmed, out, state, true);
+}
+
+fn push_unified_diff_header(
+    raw_after_marker: &str,
+    expected_side_prefix: &str,
+    out: &mut BTreeSet<String>,
+    state: &mut ExtractState,
+) {
+    let (before_tab, after_tab) = match raw_after_marker.split_once('\t') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (raw_after_marker, None),
+    };
+    if after_tab.is_some_and(|tail| tail.contains("..")) {
+        state.has_invalid_path = true;
+    }
+
+    let trimmed = before_tab.trim();
+    if trimmed.is_empty() {
+        state.has_invalid_path = true;
+        return;
+    }
+
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let Some((inner, trailing)) = after_open.split_once('"') else {
+            state.has_invalid_path = true;
+            return;
+        };
         if inner.is_empty() || inner.contains('\\') {
+            state.has_invalid_path = true;
+            return;
+        }
+        let trailing_trimmed = trailing.trim();
+        if !trailing_trimmed.is_empty()
+            && (after_tab.is_some() || !is_strict_diff_timestamp(trailing_trimmed))
+        {
             state.has_invalid_path = true;
             return;
         }
@@ -346,9 +468,30 @@ fn push_unified_diff_header(
         return;
     }
 
-    let without_ts = strip_space_separated_diff_timestamp(trimmed);
+    if trimmed.contains('"') {
+        state.has_invalid_path = true;
+        return;
+    }
+
+    // When a tab delimiter is present (`git diff` emits trailing `\t` for paths with spaces;
+    // GNU/BSD `diff -u` separates path and timestamp with `\t`), `trimmed` is the exact path.
+    if after_tab.is_some() {
+        if trimmed == "/dev/null" {
+            return;
+        }
+        let candidate = strip_diff_side_prefix(trimmed, expected_side_prefix);
+        push_candidate(candidate, out, state, true);
+        return;
+    }
+
+    let without_ts = strip_strict_space_separated_diff_timestamp(trimmed);
     if without_ts == "/dev/null" {
         return;
+    }
+    if without_ts.chars().any(char::is_whitespace) {
+        // An unquoted, non-tab-terminated unified diff header containing spaces is ambiguous
+        // across `patch` vs `git apply`; preserve the full path AND fail closed (`CS-34`).
+        state.has_invalid_path = true;
     }
     let candidate = strip_diff_side_prefix(without_ts, expected_side_prefix);
     push_candidate(candidate, out, state, true);
@@ -437,18 +580,163 @@ fn strip_diff_side_prefix<'a>(raw: &'a str, side: &str) -> &'a str {
     raw
 }
 
-fn strip_space_separated_diff_timestamp(raw: &str) -> &str {
-    if let Some((head, tail)) = raw.split_once(' ') {
-        let tail_trimmed = tail.trim_start();
-        if tail_trimmed
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_digit)
-        {
-            return head;
+fn strip_strict_space_separated_diff_timestamp(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    for (space_idx, _) in raw.match_indices(' ') {
+        let tail_start = space_idx.saturating_add(1);
+        if bytes.get(tail_start) == Some(&b' ') {
+            continue;
+        }
+        let tail = raw.get(tail_start..).unwrap_or("");
+        if is_strict_diff_timestamp(tail) {
+            let head = raw.get(..space_idx).unwrap_or("").trim_end();
+            if !head.is_empty() {
+                return head;
+            }
         }
     }
     raw
+}
+
+fn is_strict_diff_timestamp(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 64
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains("..")
+    {
+        return false;
+    }
+    is_strict_iso_diff_timestamp(raw) || is_strict_asctime_diff_timestamp(raw)
+}
+
+fn is_strict_iso_diff_timestamp(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 19 || !raw.is_ascii() {
+        return false;
+    }
+    // `YYYY-MM-DD[ Tt]HH:MM:SS`
+    if !parse_ascii_digits_range(bytes, 0, 4, 0, 9999)
+        || bytes.get(4) != Some(&b'-')
+        || !parse_ascii_digits_range(bytes, 5, 2, 1, 12)
+        || bytes.get(7) != Some(&b'-')
+        || !parse_ascii_digits_range(bytes, 8, 2, 1, 31)
+        || !matches!(bytes.get(10), Some(b' ' | b'T' | b't'))
+        || !is_strict_hh_mm_ss(bytes, 11)
+    {
+        return false;
+    }
+
+    let mut cursor = 19usize;
+    if bytes.get(cursor) == Some(&b'.') {
+        cursor = cursor.saturating_add(1);
+        let frac_start = cursor;
+        while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+            cursor = cursor.saturating_add(1);
+        }
+        let frac_len = cursor.saturating_sub(frac_start);
+        if frac_len == 0 || frac_len > 9 {
+            return false;
+        }
+    }
+
+    if cursor == bytes.len() {
+        return true;
+    }
+
+    while bytes.get(cursor) == Some(&b' ') {
+        cursor = cursor.saturating_add(1);
+    }
+    let Some(tz) = bytes.get(cursor..) else {
+        return false;
+    };
+    if matches!(tz, b"Z" | b"z" | b"UTC" | b"GMT") {
+        return true;
+    }
+    if matches!(tz.first(), Some(b'+' | b'-')) {
+        if tz.len() == 5 {
+            return parse_ascii_digits_range(tz, 1, 2, 0, 23)
+                && parse_ascii_digits_range(tz, 3, 2, 0, 59);
+        }
+        if tz.len() == 6 && tz.get(3) == Some(&b':') {
+            return parse_ascii_digits_range(tz, 1, 2, 0, 23)
+                && parse_ascii_digits_range(tz, 4, 2, 0, 59);
+        }
+    }
+    false
+}
+
+fn is_strict_asctime_diff_timestamp(raw: &str) -> bool {
+    if !raw.is_ascii() {
+        return false;
+    }
+    let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
+    let [dow, mon, day, time, year] = parts.as_slice() else {
+        return false;
+    };
+    let valid_dow = matches!(*dow, "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun");
+    let valid_mon = matches!(
+        *mon,
+        "Jan"
+            | "Feb"
+            | "Mar"
+            | "Apr"
+            | "May"
+            | "Jun"
+            | "Jul"
+            | "Aug"
+            | "Sep"
+            | "Oct"
+            | "Nov"
+            | "Dec"
+    );
+    let day_bytes = day.as_bytes();
+    let valid_day = matches!(day_bytes.len(), 1 | 2)
+        && parse_ascii_digits_range(day_bytes, 0, day_bytes.len(), 1, 31);
+    let time_bytes = time.as_bytes();
+    let valid_time = time_bytes.len() == 8 && is_strict_hh_mm_ss(time_bytes, 0);
+    let year_bytes = year.as_bytes();
+    let valid_year = year_bytes.len() == 4 && parse_ascii_digits_range(year_bytes, 0, 4, 0, 9999);
+    valid_dow && valid_mon && valid_day && valid_time && valid_year
+}
+
+fn is_strict_hh_mm_ss(bytes: &[u8], start: usize) -> bool {
+    let Some(colon1) = start.checked_add(2) else {
+        return false;
+    };
+    let Some(min_start) = start.checked_add(3) else {
+        return false;
+    };
+    let Some(colon2) = start.checked_add(5) else {
+        return false;
+    };
+    let Some(sec_start) = start.checked_add(6) else {
+        return false;
+    };
+    parse_ascii_digits_range(bytes, start, 2, 0, 23)
+        && bytes.get(colon1) == Some(&b':')
+        && parse_ascii_digits_range(bytes, min_start, 2, 0, 59)
+        && bytes.get(colon2) == Some(&b':')
+        && parse_ascii_digits_range(bytes, sec_start, 2, 0, 60)
+}
+
+fn parse_ascii_digits_range(bytes: &[u8], start: usize, len: usize, min: u32, max: u32) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let Some(slice) = bytes.get(start..end) else {
+        return false;
+    };
+    let mut acc = 0u32;
+    for &byte in slice {
+        if !byte.is_ascii_digit() {
+            return false;
+        }
+        acc = acc
+            .saturating_mul(10)
+            .saturating_add(u32::from(byte.saturating_sub(b'0')));
+    }
+    (min..=max).contains(&acc)
 }
 
 fn collect_paths_from_value(

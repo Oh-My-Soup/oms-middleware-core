@@ -126,7 +126,7 @@ impl TtsrAction {
     }
 }
 
-/// Wave 1 declarative pattern/regex rule specification (100% backwards-compatible).
+/// Declarative pattern/regex rule specification (backwards-compatible with [`TtsrRuleEngine::add_rule`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TtsrRule {
     pub rule_id: String,
@@ -253,7 +253,7 @@ impl TtsrRuleEngine {
         )
     }
 
-    /// Register and compile a Wave 1 [`TtsrRule`], maintaining deterministic `(Reverse(priority), rule_id)` order.
+    /// Register and compile a declarative [`TtsrRule`], maintaining deterministic `(Reverse(priority), rule_id)` order.
     pub fn add_rule(&mut self, rule: TtsrRule) -> Result<(), MiddlewareError> {
         self.add_rule_internal(TtsrRuleSpec::from(rule), None)
     }
