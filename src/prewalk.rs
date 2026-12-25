@@ -448,6 +448,19 @@ impl PrewalkController {
             });
         };
 
+        if &artifact.content_digest == expected_digest {
+            if let ApprovalDecision::Denied {
+                hard_denial: true,
+                ref reason,
+                ..
+            } = decision
+            {
+                guard.phase = PrewalkPhase::Disarmed {
+                    reason: reason.clone(),
+                };
+            }
+        }
+
         verify_prewalk_approval_decision(
             expected_digest,
             &artifact,
@@ -632,7 +645,14 @@ impl Middleware for PrewalkController {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<MiddlewareProposal, SdkError> {
-        let (phase_name, restricted, armed_scope, class, allowed_plan_path) = {
+        let (
+            phase_name,
+            restricted,
+            armed_scope,
+            class,
+            allowed_plan_path,
+            allowed_plan_root_handle,
+        ) = {
             let guard = self
                 .state
                 .read()
@@ -656,6 +676,7 @@ impl Middleware for PrewalkController {
                 armed_scope,
                 class,
                 guard.config.allowed_plan_write_path.clone(),
+                guard.config.allowed_plan_root_handle.clone(),
             )
         };
 
@@ -667,7 +688,13 @@ impl Middleware for PrewalkController {
         if let (Some((armed_session, armed_branch)), SchedulingClass::Write, Some(allowed)) =
             (armed_scope, class, allowed_plan_path)
         {
-            match permits_armed_plan_write(&allowed, armed_session, armed_branch, invocation) {
+            match permits_armed_plan_write(
+                &allowed,
+                allowed_plan_root_handle.as_ref(),
+                armed_session,
+                armed_branch,
+                invocation,
+            ) {
                 Ok(()) => return Ok(MiddlewareProposal::AllowUnchanged),
                 Err(err) => {
                     return Ok(MiddlewareProposal::DenyEffect {
@@ -681,13 +708,12 @@ impl Middleware for PrewalkController {
             }
         }
 
-        let hard_denial = phase_name == "armed";
         Ok(MiddlewareProposal::DenyEffect {
             reason: format!(
                 "Prewalk ({phase_name}) denies {:?} tool `{}` until the plan artifact is validated and handed off to the edit model",
                 class, invocation.tool_id
             ),
-            hard_denial,
+            hard_denial: true,
         })
     }
 

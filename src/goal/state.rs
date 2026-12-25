@@ -150,7 +150,7 @@ pub(super) fn flush_wall_clock_locked(guard: &mut GoalInnerState, now_unix_ms: u
     let Some(goal) = guard.goal.as_mut() else {
         return;
     };
-    if !matches!(goal.status, GoalStatus::Active | GoalStatus::BudgetLimited) {
+    if goal.status != GoalStatus::Active {
         return;
     }
     if let Some(last) = guard.last_wall_accounted_ms {
@@ -188,7 +188,9 @@ pub(super) fn apply_usage_locked(
         goal.tokens_used = goal.tokens_used.saturating_add(delta.billable_tokens());
         if delta.elapsed_ms > 0 {
             goal.elapsed_ms = goal.elapsed_ms.saturating_add(delta.elapsed_ms);
-            guard.last_wall_accounted_ms = Some(now_unix_ms);
+            if goal.status == GoalStatus::Active {
+                guard.last_wall_accounted_ms = Some(now_unix_ms);
+            }
         }
         goal.cost_micros_usd = goal.cost_micros_usd.saturating_add(delta.cost_micros_usd);
         goal.updated_at_unix_ms = now_unix_ms;
@@ -213,15 +215,20 @@ pub(super) fn apply_usage_locked(
     };
 
     let budget_breach = check_budget_breach(goal, &budget);
-    if budget_breach.is_some() && goal.status == GoalStatus::Active {
+    let became_budget_limited = budget_breach.is_some() && goal.status == GoalStatus::Active;
+    if became_budget_limited {
         goal.status = GoalStatus::BudgetLimited;
     }
 
-    GoalUsageReport {
+    let report = GoalUsageReport {
         tokens_used: goal.tokens_used,
         elapsed_ms: goal.elapsed_ms,
         cost_micros_usd: goal.cost_micros_usd,
         cost_warning,
         budget_breach,
+    };
+    if became_budget_limited {
+        guard.last_wall_accounted_ms = None;
     }
+    report
 }

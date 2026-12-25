@@ -7,7 +7,12 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    error::MiddlewareError, path_extract::normalize_rel_path, ttsr::diagnostics::TtsrStreamSource,
+    error::MiddlewareError,
+    path_extract::normalize_rel_path,
+    ttsr::{
+        diagnostics::TtsrStreamSource,
+        lexer::{MAX_STRUCTURAL_TOKENS, SourceToken, TokenKind, tokenize_source},
+    },
 };
 
 /// Default judge violation confidence threshold in basis points (`7_000` = 70.0%).
@@ -15,9 +20,6 @@ pub const DEFAULT_JUDGE_THRESHOLD_BPS: u16 = 7_000;
 
 /// Maximum UTF-8 bytes forwarded to a pluggable [`TtsrRuleJudge`] (`CS-37`).
 pub const MAX_JUDGE_CONTENT_BYTES: usize = 16 * 1024;
-
-/// Maximum tokens scanned by the structural/AST matcher per evaluation (`CS-37`).
-const MAX_STRUCTURAL_TOKENS: usize = 4_096;
 
 /// Maximum matching transitions executed per structural/AST evaluation (`CS-37`).
 const MAX_STRUCTURAL_STEPS: usize = 65_536;
@@ -130,21 +132,12 @@ enum PatternElem {
     VariadicMeta(Option<String>),
 }
 
+/// Outcome of synchronous pattern evaluation including bounded-scan truncation signal (`CS-34`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum TokenKind {
-    Ident(String),
-    Number(String),
-    StringLit(String),
-    Punct(char),
-    Open(char),
-    Close(char),
-}
-
-#[derive(Debug, Clone)]
-struct SourceToken {
-    kind: TokenKind,
-    byte_start: usize,
-    byte_end: usize,
+pub(super) struct SyncMatchOutcome {
+    pub(super) excerpt: Option<String>,
+    /// `true` when the matcher hit token or step limits without finding a match.
+    pub(super) truncated: bool,
 }
 
 #[derive(Debug)]
@@ -211,14 +204,20 @@ impl CompiledPattern {
     }
 
     /// Evaluate synchronous patterns (`Regex`, `Structural`, `AstPattern`), returning a
-    /// bounded matched excerpt on hit.
-    pub(super) fn match_sync(&self, text: &str, file_paths: &[String]) -> Option<String> {
+    /// bounded matched excerpt on hit or propagating structural token/step truncation.
+    pub(super) fn match_sync(&self, text: &str, file_paths: &[String]) -> SyncMatchOutcome {
         match self {
-            Self::Regex(regex) => regex
-                .find(text)
-                .map(|found| build_excerpt(text, found.start(), found.end())),
+            Self::Regex(regex) => SyncMatchOutcome {
+                excerpt: regex
+                    .find(text)
+                    .map(|found| build_excerpt(text, found.start(), found.end())),
+                truncated: false,
+            },
             Self::Structural(structural) => structural.match_text(text, file_paths),
-            Self::Judge(_) => None,
+            Self::Judge(_) => SyncMatchOutcome {
+                excerpt: None,
+                truncated: false,
+            },
         }
     }
 }
@@ -251,14 +250,24 @@ fn compile_structural_pattern(
             reason: "structural/AST pattern must not be empty".to_owned(),
         });
     }
-    let normalized_langs: Vec<String> = languages
+    let mut normalized_langs: Vec<String> = languages
         .iter()
         .map(|lang| canonical_language_alias(lang))
         .filter(|lang| !lang.is_empty())
         .collect();
+    normalized_langs.sort();
+    normalized_langs.dedup();
     let rust_mode =
         normalized_langs.len() == 1 && normalized_langs.first().map(String::as_str) == Some("rust");
-    let elems = tokenize_pattern(trimmed, rust_mode);
+    let (elems, pattern_truncated) = tokenize_pattern(trimmed, rust_mode);
+    if pattern_truncated {
+        return Err(MiddlewareError::InvalidRule {
+            rule_id: rule_id.to_owned(),
+            reason: format!(
+                "structural/AST pattern exceeded max token limit ({MAX_STRUCTURAL_TOKENS})"
+            ),
+        });
+    }
     if elems.is_empty() {
         return Err(MiddlewareError::InvalidRule {
             rule_id: rule_id.to_owned(),
@@ -273,21 +282,30 @@ fn compile_structural_pattern(
 }
 
 impl CompiledStructuralPattern {
-    fn match_text(&self, text: &str, file_paths: &[String]) -> Option<String> {
+    fn match_text(&self, text: &str, file_paths: &[String]) -> SyncMatchOutcome {
         if !self.languages.is_empty() && !matches_any_language(file_paths, &self.languages) {
-            return None;
+            return SyncMatchOutcome {
+                excerpt: None,
+                truncated: false,
+            };
         }
         let rust_mode = (self.languages.len() == 1
             && self.languages.first().map(String::as_str) == Some("rust"))
             || (!file_paths.is_empty() && file_paths.iter().all(|path| is_rust_path(path)));
-        let tokens = tokenize_source(text, self.skip_comments, rust_mode);
+        let tokenized = tokenize_source(text, self.skip_comments, rust_mode);
+        let tokens = tokenized.tokens;
         if tokens.is_empty() {
-            return None;
+            return SyncMatchOutcome {
+                excerpt: None,
+                truncated: tokenized.truncated,
+            };
         }
 
         let mut steps = 0usize;
+        let mut step_limit_hit = false;
         for start_idx in 0..tokens.len() {
             if steps >= MAX_STRUCTURAL_STEPS {
+                step_limit_hit = true;
                 break;
             }
             let mut bindings = BTreeMap::new();
@@ -298,16 +316,23 @@ impl CompiledStructuralPattern {
                 start_idx,
                 &mut bindings,
                 &mut steps,
+                &mut step_limit_hit,
             ) {
                 let start_byte = tokens.get(start_idx).map_or(0, |tok| tok.byte_start);
                 let end_byte = end_idx
                     .checked_sub(1)
                     .and_then(|last| tokens.get(last))
                     .map_or(start_byte, |tok| tok.byte_end);
-                return Some(build_excerpt(text, start_byte, end_byte));
+                return SyncMatchOutcome {
+                    excerpt: Some(build_excerpt(text, start_byte, end_byte)),
+                    truncated: false,
+                };
             }
         }
-        None
+        SyncMatchOutcome {
+            excerpt: None,
+            truncated: tokenized.truncated || step_limit_hit,
+        }
     }
 }
 
@@ -318,8 +343,10 @@ fn match_from(
     tok_idx: usize,
     bindings: &mut BTreeMap<String, Vec<TokenKind>>,
     steps: &mut usize,
+    step_limit_hit: &mut bool,
 ) -> Option<usize> {
     if *steps >= MAX_STRUCTURAL_STEPS {
+        *step_limit_hit = true;
         return None;
     }
     *steps = steps.saturating_add(1);
@@ -339,6 +366,7 @@ fn match_from(
                     tok_idx.saturating_add(1),
                     bindings,
                     steps,
+                    step_limit_hit,
                 )
             } else {
                 None
@@ -376,6 +404,7 @@ fn match_from(
                         cursor,
                         bindings,
                         steps,
+                        step_limit_hit,
                     ) {
                         return Some(final_end);
                     }
@@ -399,6 +428,7 @@ fn match_from(
                 };
                 cursor = next_cursor;
                 if *steps >= MAX_STRUCTURAL_STEPS {
+                    *step_limit_hit = true;
                     break;
                 }
             }
@@ -434,6 +464,7 @@ fn match_from(
                         cursor,
                         bindings,
                         steps,
+                        step_limit_hit,
                     ) {
                         return Some(final_end);
                     }
@@ -455,6 +486,7 @@ fn match_from(
                 };
                 cursor = next_cursor;
                 if *steps >= MAX_STRUCTURAL_STEPS {
+                    *step_limit_hit = true;
                     break;
                 }
             }
@@ -503,8 +535,9 @@ const fn matching_closing_delim(open: char) -> Option<char> {
     }
 }
 
-fn tokenize_pattern(pattern: &str, rust_mode: bool) -> Vec<PatternElem> {
-    let raw = tokenize_source(pattern, false, rust_mode);
+fn tokenize_pattern(pattern: &str, rust_mode: bool) -> (Vec<PatternElem>, bool) {
+    let tokenized = tokenize_source(pattern, false, rust_mode);
+    let raw = tokenized.tokens;
     let mut out = Vec::with_capacity(raw.len());
     let mut idx = 0usize;
     while let Some(tok) = raw.get(idx) {
@@ -542,7 +575,7 @@ fn tokenize_pattern(pattern: &str, rust_mode: bool) -> Vec<PatternElem> {
         out.push(PatternElem::Token(tok.kind.clone()));
         idx = idx.saturating_add(1);
     }
-    out
+    (out, tokenized.truncated)
 }
 
 fn is_metavar_ident(ident: &str) -> bool {
@@ -550,272 +583,6 @@ fn is_metavar_ident(ident: &str) -> bool {
         && ident
             .bytes()
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
-fn tokenize_source(text: &str, skip_comments: bool, rust_mode: bool) -> Vec<SourceToken> {
-    let bytes = text.as_bytes();
-    let mut tokens = Vec::new();
-    let mut idx = 0usize;
-
-    while idx < bytes.len() && tokens.len() < MAX_STRUCTURAL_TOKENS {
-        let Some(&byte) = bytes.get(idx) else {
-            break;
-        };
-        if byte.is_ascii_whitespace() {
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if skip_comments && byte == b'/' && bytes.get(idx.saturating_add(1)) == Some(&b'/') {
-            idx = idx.saturating_add(2);
-            while let Some(&next_b) = bytes.get(idx) {
-                idx = idx.saturating_add(1);
-                if next_b == b'\n' {
-                    break;
-                }
-            }
-            continue;
-        }
-        if skip_comments && byte == b'/' && bytes.get(idx.saturating_add(1)) == Some(&b'*') {
-            idx = idx.saturating_add(2);
-            let mut closed = false;
-            while idx.saturating_add(1) < bytes.len() {
-                if bytes.get(idx) == Some(&b'*') && bytes.get(idx.saturating_add(1)) == Some(&b'/')
-                {
-                    idx = idx.saturating_add(2);
-                    closed = true;
-                    break;
-                }
-                idx = idx.saturating_add(1);
-            }
-            if !closed {
-                idx = bytes.len();
-            }
-            continue;
-        }
-        if byte == b'\'' {
-            let start = idx;
-            if let Some(end) = try_lex_char_literal(text, bytes, start) {
-                let slice = text.get(start..end).unwrap_or("");
-                tokens.push(SourceToken {
-                    kind: TokenKind::StringLit(slice.to_owned()),
-                    byte_start: start,
-                    byte_end: end,
-                });
-                idx = end;
-                continue;
-            }
-            if rust_mode || looks_like_rust_lifetime(bytes, start, &tokens) {
-                idx = idx.saturating_add(1);
-                tokens.push(SourceToken {
-                    kind: TokenKind::Punct('\''),
-                    byte_start: start,
-                    byte_end: idx,
-                });
-                continue;
-            }
-            if let Some(end) = try_lex_single_quoted_string_same_line(bytes, start) {
-                let slice = text.get(start..end).unwrap_or("");
-                tokens.push(SourceToken {
-                    kind: TokenKind::StringLit(slice.to_owned()),
-                    byte_start: start,
-                    byte_end: end,
-                });
-                idx = end;
-                continue;
-            }
-            idx = idx.saturating_add(1);
-            tokens.push(SourceToken {
-                kind: TokenKind::Punct('\''),
-                byte_start: start,
-                byte_end: idx,
-            });
-            continue;
-        }
-        if matches!(byte, b'"' | b'`') {
-            let quote = byte;
-            let start = idx;
-            idx = idx.saturating_add(1);
-            while let Some(&next_b) = bytes.get(idx) {
-                idx = idx.saturating_add(1);
-                if next_b == b'\\' {
-                    idx = idx.saturating_add(1).min(bytes.len());
-                    continue;
-                }
-                if next_b == quote {
-                    break;
-                }
-            }
-            let slice = text.get(start..idx).unwrap_or("");
-            tokens.push(SourceToken {
-                kind: TokenKind::StringLit(slice.to_owned()),
-                byte_start: start,
-                byte_end: idx,
-            });
-            continue;
-        }
-        if byte.is_ascii_alphabetic() || byte == b'_' {
-            let start = idx;
-            idx = idx.saturating_add(1);
-            while bytes
-                .get(idx)
-                .is_some_and(|next_b| next_b.is_ascii_alphanumeric() || *next_b == b'_')
-            {
-                idx = idx.saturating_add(1);
-            }
-            let slice = text.get(start..idx).unwrap_or("");
-            tokens.push(SourceToken {
-                kind: TokenKind::Ident(slice.to_owned()),
-                byte_start: start,
-                byte_end: idx,
-            });
-            continue;
-        }
-        if byte.is_ascii_digit() {
-            let start = idx;
-            idx = idx.saturating_add(1);
-            while bytes
-                .get(idx)
-                .is_some_and(|next_b| next_b.is_ascii_alphanumeric() || *next_b == b'_')
-            {
-                idx = idx.saturating_add(1);
-            }
-            let slice = text.get(start..idx).unwrap_or("");
-            tokens.push(SourceToken {
-                kind: TokenKind::Number(slice.to_owned()),
-                byte_start: start,
-                byte_end: idx,
-            });
-            continue;
-        }
-
-        // Single Unicode character punctuation or delimiter.
-        let Some(ch) = text.get(idx..).and_then(|rest| rest.chars().next()) else {
-            break;
-        };
-        let char_len = ch.len_utf8();
-        let start = idx;
-        idx = idx.saturating_add(char_len);
-        let kind = match ch {
-            '(' | '{' | '[' => TokenKind::Open(ch),
-            ')' | '}' | ']' => TokenKind::Close(ch),
-            other => TokenKind::Punct(other),
-        };
-        tokens.push(SourceToken {
-            kind,
-            byte_start: start,
-            byte_end: idx,
-        });
-    }
-
-    tokens
-}
-
-fn try_lex_char_literal(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
-    let after_open = start.saturating_add(1);
-    let &first = bytes.get(after_open)?;
-    if first == b'\\' {
-        let esc = bytes.get(after_open.saturating_add(1)).copied()?;
-        if matches!(esc, b'\'' | b'\\') {
-            let close_pos = after_open.saturating_add(2);
-            return (bytes.get(close_pos) == Some(&b'\'')).then_some(close_pos.saturating_add(1));
-        }
-        let max_end = after_open.saturating_add(16).min(bytes.len());
-        let mut cursor = after_open.saturating_add(1);
-        while cursor < max_end {
-            let &ch = bytes.get(cursor)?;
-            if ch == b'\'' {
-                return Some(cursor.saturating_add(1));
-            }
-            if !ch.is_ascii_alphanumeric() && !matches!(ch, b'{' | b'}' | b'_') {
-                return None;
-            }
-            cursor = cursor.saturating_add(1);
-        }
-        return None;
-    }
-
-    let ch = text.get(after_open..)?.chars().next()?;
-    if matches!(ch, '\'' | '\n' | '\r') {
-        return None;
-    }
-    let close_pos = after_open.saturating_add(ch.len_utf8());
-    (bytes.get(close_pos) == Some(&b'\'')).then_some(close_pos.saturating_add(1))
-}
-
-fn looks_like_rust_lifetime(bytes: &[u8], start: usize, prior_tokens: &[SourceToken]) -> bool {
-    let ident_start = start.saturating_add(1);
-    let Some(&first) = bytes.get(ident_start) else {
-        return false;
-    };
-    if !first.is_ascii_alphabetic() && first != b'_' {
-        return false;
-    }
-    let mut ident_end = ident_start.saturating_add(1);
-    while bytes
-        .get(ident_end)
-        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-    {
-        ident_end = ident_end.saturating_add(1);
-    }
-    if bytes.get(ident_end) == Some(&b'\'') {
-        return false;
-    }
-
-    if matches!(bytes.get(ident_end), Some(b'>' | b':')) {
-        return true;
-    }
-
-    if let Some(prev) = prior_tokens.last() {
-        let preceded_by_lifetime_intro = match &prev.kind {
-            TokenKind::Punct('<' | '&' | '+') => true,
-            TokenKind::Ident(word) => {
-                matches!(word.as_str(), "mut" | "break" | "continue" | "dyn" | "for")
-            }
-            _ => false,
-        };
-        if preceded_by_lifetime_intro {
-            return true;
-        }
-    }
-
-    // Handle multi-lifetime lists like `struct Foo<'a, 'b, 'c>` where `, 'b` follows `'a,`.
-    if prior_tokens.len() >= 3 {
-        let tail_start = prior_tokens.len().saturating_sub(3);
-        if let Some([tok_quote, tok_ident, tok_comma]) = prior_tokens.get(tail_start..) {
-            if tok_quote.kind == TokenKind::Punct('\'')
-                && matches!(tok_ident.kind, TokenKind::Ident(_))
-                && tok_comma.kind == TokenKind::Punct(',')
-            {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-fn try_lex_single_quoted_string_same_line(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut cursor = start.saturating_add(1);
-    while let Some(&next_b) = bytes.get(cursor) {
-        cursor = cursor.saturating_add(1);
-        if next_b == b'\\' {
-            if bytes
-                .get(cursor)
-                .is_some_and(|escaped| matches!(escaped, b'\n' | b'\r'))
-            {
-                return None;
-            }
-            cursor = cursor.saturating_add(1).min(bytes.len());
-            continue;
-        }
-        if matches!(next_b, b'\n' | b'\r') {
-            return None;
-        }
-        if next_b == b'\'' {
-            return Some(cursor);
-        }
-    }
-    None
 }
 
 fn is_rust_path(raw_path: &str) -> bool {

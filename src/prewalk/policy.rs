@@ -12,7 +12,7 @@ use oms_contracts::{
 use crate::{
     error::MiddlewareError,
     plan_mode::{
-        LOCAL_PLAN_SCHEME, PlanApprovalEpochs,
+        DEFAULT_PLAN_SANDBOX_ROOT_HANDLE, LOCAL_PLAN_SCHEME, PlanApprovalEpochs,
         plan_write_policy::{
             PATH_ARG_KEYS, extract_hashline_patch_targets, is_destructive_tool_id,
             validate_write_arguments,
@@ -25,16 +25,21 @@ use crate::{
 pub const PREWALK_APPROVAL_TOOL_ID: &str = "oms/prewalk/approve";
 
 /// Verify whether a `SchedulingClass::Write` invocation during [`crate::PrewalkPhase::Armed`]
-/// strictly targets ONLY `allowed_plan_write_path` within the bound `(session_id, branch_id)`,
-/// enforcing the same fail-closed safeguards as Wave 1 [`crate::PlanSandbox`]:
+/// strictly targets ONLY `allowed_plan_write_path` within the bound `(session_id, branch_id)`
+/// and pinned plan sandbox root handle, enforcing the same fail-closed safeguards as
+/// [`crate::PlanSandbox`]:
 /// - session/branch ownership check;
+/// - pinned sandbox root handle distinct from `"workspace"` (defaults to `"plan-sandbox"`);
 /// - destructive tool denial (`delete_file`, `fs_remove`, `fs_rename`, etc.);
-/// - `granted_capabilities` confinement (no `"workspace"` writes for `local://`, no unbounded
-///   `subpath: None`, no `SessionAppend`/`ProcessSpawn`/`NetworkConnect`/`SecretUse`/`Delegate`);
+/// - `granted_capabilities` confinement (every `FsWrite` pinned to `sandbox_root_handle` and
+///   exact `expected_subpath`; no `SessionAppend`/`ProcessSpawn`/`NetworkConnect`/`SecretUse`/
+///   `Delegate`);
 /// - strict top-level argument key allowlist (rejecting extra/unknown/multi-target/forbidden keys);
+/// - strict `args.root_handle` pinning to `sandbox_root_handle` across all path forms;
 /// - strict Hashline `[PATH#TAG]` patch verification rejecting smuggling and destructive commands.
 pub(super) fn permits_armed_plan_write(
     allowed_plan_write_path: &str,
+    allowed_plan_root_handle: Option<&ResourceHandleId>,
     armed_session_id: SessionId,
     armed_branch_id: BranchId,
     invocation: &oms_contracts::ToolInvocation,
@@ -48,6 +53,7 @@ pub(super) fn permits_armed_plan_write(
         });
     }
 
+    let sandbox_root_handle = resolve_prewalk_sandbox_root_handle(allowed_plan_root_handle)?;
     let expected_subpath = validate_allowed_plan_path(allowed_plan_write_path)?;
 
     if is_destructive_tool_id(&invocation.tool_id) {
@@ -60,7 +66,7 @@ pub(super) fn permits_armed_plan_write(
     }
 
     verify_prewalk_granted_capabilities(
-        allowed_plan_write_path,
+        &sandbox_root_handle,
         &expected_subpath,
         &invocation.granted_capabilities,
     )?;
@@ -76,7 +82,6 @@ pub(super) fn permits_armed_plan_write(
 
     validate_write_arguments(args_obj)?;
 
-    let is_local_url = allowed_plan_write_path.starts_with(LOCAL_PLAN_SCHEME);
     let arg_root_handle = match args_obj.get("root_handle") {
         Some(serde_json::Value::String(raw)) => {
             let parsed = ResourceHandleId::new(raw.clone()).map_err(|err| {
@@ -85,12 +90,12 @@ pub(super) fn permits_armed_plan_write(
                     reason: err.to_string(),
                 }
             })?;
-            if is_local_url && parsed.as_str().eq_ignore_ascii_case("workspace") {
+            if parsed != sandbox_root_handle {
                 return Err(MiddlewareError::PlanSandboxViolation {
                     target: raw.clone(),
-                    reason:
-                        "root_handle `workspace` is read-only during Prewalk planning for `local://` plan files"
-                            .to_owned(),
+                    reason: format!(
+                        "root_handle `{parsed}` is read-only during Prewalk planning (only `{sandbox_root_handle}` is writable)"
+                    ),
                 });
             }
             Some(parsed)
@@ -117,6 +122,7 @@ pub(super) fn permits_armed_plan_write(
             verify_target_matches_allowed(
                 raw_path,
                 allowed_plan_write_path,
+                &sandbox_root_handle,
                 arg_root_handle.as_ref(),
             )?;
             verified_any = true;
@@ -135,6 +141,7 @@ pub(super) fn permits_armed_plan_write(
             verify_target_matches_allowed(
                 &target,
                 allowed_plan_write_path,
+                &sandbox_root_handle,
                 arg_root_handle.as_ref(),
             )?;
             verified_any = true;
@@ -152,6 +159,29 @@ pub(super) fn permits_armed_plan_write(
     }
 
     Ok(())
+}
+
+fn resolve_prewalk_sandbox_root_handle(
+    configured: Option<&ResourceHandleId>,
+) -> Result<ResourceHandleId, MiddlewareError> {
+    let handle = match configured {
+        Some(explicit) => explicit.clone(),
+        None => ResourceHandleId::new(DEFAULT_PLAN_SANDBOX_ROOT_HANDLE).map_err(|err| {
+            MiddlewareError::PlanSandboxViolation {
+                target: DEFAULT_PLAN_SANDBOX_ROOT_HANDLE.to_owned(),
+                reason: err.to_string(),
+            }
+        })?,
+    };
+    if handle.as_str().eq_ignore_ascii_case("workspace") {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: handle.to_string(),
+            reason:
+                "prewalk plan sandbox root_handle must be distinct from the read-only `workspace` handle"
+                    .to_owned(),
+        });
+    }
+    Ok(handle)
 }
 
 fn validate_allowed_plan_path(allowed: &str) -> Result<RelativeResourcePath, MiddlewareError> {
@@ -223,12 +253,10 @@ fn validate_allowed_plan_path(allowed: &str) -> Result<RelativeResourcePath, Mid
 }
 
 fn verify_prewalk_granted_capabilities(
-    allowed_plan_write_path: &str,
+    sandbox_root_handle: &ResourceHandleId,
     expected_subpath: &RelativeResourcePath,
     capabilities: &[CapabilitySpec],
 ) -> Result<(), MiddlewareError> {
-    let forbid_workspace_handle = allowed_plan_write_path.starts_with(LOCAL_PLAN_SCHEME)
-        || Path::new(allowed_plan_write_path).is_absolute();
     for capability in capabilities {
         match capability {
             CapabilitySpec::FsRead { .. }
@@ -239,13 +267,12 @@ fn verify_prewalk_granted_capabilities(
                 subpath,
                 ..
             } => {
-                if forbid_workspace_handle && root_handle.as_str().eq_ignore_ascii_case("workspace")
-                {
+                if root_handle != sandbox_root_handle {
                     return Err(MiddlewareError::PlanSandboxViolation {
                         target: root_handle.to_string(),
-                        reason:
-                            "FsWrite capability targeting `workspace` is forbidden during Prewalk planning"
-                                .to_owned(),
+                        reason: format!(
+                            "FsWrite capability targets `{root_handle}`, not prewalk plan sandbox `{sandbox_root_handle}`"
+                        ),
                     });
                 }
                 if subpath.as_ref() != Some(expected_subpath) {
@@ -279,6 +306,7 @@ fn verify_prewalk_granted_capabilities(
 fn verify_target_matches_allowed(
     raw_target: &str,
     allowed: &str,
+    sandbox_root_handle: &ResourceHandleId,
     arg_root_handle: Option<&ResourceHandleId>,
 ) -> Result<(), MiddlewareError> {
     if raw_target.is_empty()
@@ -300,7 +328,7 @@ fn verify_target_matches_allowed(
         if raw_target == allowed {
             return Ok(());
         }
-        if arg_root_handle.is_some() && raw_target == allowed_local_file {
+        if arg_root_handle == Some(sandbox_root_handle) && raw_target == allowed_local_file {
             return Ok(());
         }
         return Err(MiddlewareError::PlanSandboxViolation {

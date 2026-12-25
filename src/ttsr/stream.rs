@@ -3,13 +3,21 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use oms_contracts::PromptContribution;
+use oms_contracts::{
+    BlobRef, ContentDigest, ExecutionContextScope, ModuleIdentity, PromptContribution,
+    PromptRegion, TrustClass,
+};
 
-use crate::ttsr::{
-    DEFAULT_MAX_BUFFERED_WARNINGS, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE,
-    DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL, DEFAULT_MAX_STREAM_BUFFERS, RepeatMode, TtsrAction,
-    TtsrGlobMatcher, TtsrRuleSpec, TtsrStreamSource, TtsrWarning,
-    matcher::{CompiledPattern, ceil_char_boundary, floor_char_boundary},
+use crate::{
+    error::MiddlewareError,
+    ttsr::{
+        DEFAULT_MAX_BUFFERED_WARNINGS, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE,
+        DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL, DEFAULT_MAX_STREAM_BUFFERS,
+        MAX_JUDGE_CONTENT_BYTES, RepeatMode, TtsrAction, TtsrGlobMatcher, TtsrJudgeRequest,
+        TtsrRuleEngine, TtsrRuleJudge, TtsrRuleSpec, TtsrStreamContext, TtsrStreamDecision,
+        TtsrStreamSource, TtsrWarning,
+        matcher::{CompiledPattern, SyncMatchOutcome, ceil_char_boundary, floor_char_boundary},
+    },
 };
 
 #[derive(Debug)]
@@ -50,18 +58,28 @@ impl CompiledTtsrRule {
         self.globs.iter().any(|glob| glob.matches_any(file_paths))
     }
 
-    pub(super) fn match_sync_texts(&self, texts: &[&str], file_paths: &[String]) -> Option<String> {
+    pub(super) fn match_sync_texts(
+        &self,
+        texts: &[&str],
+        file_paths: &[String],
+    ) -> SyncMatchOutcome {
+        let mut any_truncated = false;
         for pattern in &self.patterns {
             if pattern.is_judge() {
                 continue;
             }
             for text in texts {
-                if let Some(excerpt) = pattern.match_sync(text, file_paths) {
-                    return Some(excerpt);
+                let outcome = pattern.match_sync(text, file_paths);
+                if outcome.excerpt.is_some() {
+                    return outcome;
                 }
+                any_truncated |= outcome.truncated;
             }
         }
-        None
+        SyncMatchOutcome {
+            excerpt: None,
+            truncated: any_truncated,
+        }
     }
 }
 
@@ -185,39 +203,37 @@ impl TtsrRuntimeState {
         entry.truncated = true;
 
         if delta.len() <= max_bytes {
-            // Sliding window: evict the oldest UTF-8-aligned prefix so every byte of the new
-            // delta AND its boundary overlap with prior chunks stays within `max_bytes`!
-            let excess = entry
+            // Scan the full boundary-spanning concatenation (`prior_tail || delta`, bounded by
+            // `2 * max_bytes`) so chunk-boundary patterns can never be evicted before scanning,
+            // then retain only the trailing UTF-8-aligned `<= max_bytes` suffix in `entry.text`.
+            let mut combined = String::with_capacity(entry.text.len().saturating_add(delta.len()));
+            combined.push_str(&entry.text);
+            combined.push_str(delta);
+
+            let excess = combined.len().saturating_sub(max_bytes);
+            let drop_bytes = ceil_char_boundary(&combined, excess);
+            entry.text.clear();
+            entry
                 .text
-                .len()
-                .saturating_add(delta.len())
-                .saturating_sub(max_bytes);
-            let drop_bytes = ceil_char_boundary(&entry.text, excess);
-            entry.text.drain(..drop_bytes);
-            entry.text.push_str(delta);
+                .push_str(combined.get(drop_bytes..).unwrap_or(""));
+
             return StreamAppendResult {
-                scan_windows: vec![entry.text.clone()],
+                scan_windows: vec![combined],
                 truncated: true,
                 unscanned_overflow: false,
             };
         }
 
-        // Single delta exceeds `max_bytes`: scan bounded boundary-joined head window AND
-        // trailing sliding window (retaining the tail in the buffer), and flag unscanned
-        // middle overflow so callers with `DenyEffect` rules fail closed.
+        // Single delta exceeds `max_bytes`: scan a bounded boundary-spanning head window
+        // (`prior_tail || delta_head`, bounded by `2 * max_bytes`) AND the trailing sliding
+        // window (retaining the tail in the buffer), and flag unscanned middle overflow so
+        // callers with `DenyEffect` rules fail closed.
         let mut scan_windows = Vec::with_capacity(2);
-        let remaining_for_head = max_bytes.saturating_sub(entry.text.len());
-        let head_cut = floor_char_boundary(delta, remaining_for_head);
-        let mut head_window = String::with_capacity(max_bytes);
+        let head_cut = floor_char_boundary(delta, max_bytes);
+        let mut head_window = String::with_capacity(entry.text.len().saturating_add(head_cut));
         head_window.push_str(&entry.text);
         if let Some(prefix_chunk) = delta.get(..head_cut) {
             head_window.push_str(prefix_chunk);
-        }
-        if head_window.is_empty() {
-            let pure_head_cut = floor_char_boundary(delta, max_bytes);
-            if let Some(chunk) = delta.get(..pure_head_cut) {
-                head_window.push_str(chunk);
-            }
         }
         scan_windows.push(head_window);
 
@@ -403,4 +419,163 @@ pub(super) fn slice_utf8_bounded(text: &str, max_bytes: usize) -> (&str, bool) {
     }
     let end = floor_char_boundary(text, max_bytes);
     (text.get(..end).unwrap_or(""), true)
+}
+
+pub(super) fn build_ttsr_prompt_contribution(
+    module_identity: &ModuleIdentity,
+    rule_id: &str,
+    priority: i32,
+    scope: &ExecutionContextScope,
+    placement: PromptRegion,
+    content: &str,
+    provenance: &str,
+) -> PromptContribution {
+    let digest = ContentDigest::sha256_of(content.as_bytes());
+    let digest_prefix = digest.as_hex().get(..16).unwrap_or(digest.as_hex());
+    #[expect(
+        clippy::expect_used,
+        reason = "the fallback is a non-empty literal well under the identifier length limit"
+    )]
+    let blob = BlobRef::new(format!("blob:ttsr:{rule_id}:{digest_prefix}"))
+        .unwrap_or_else(|_| BlobRef::new("blob:ttsr:contribution").expect("valid"));
+    PromptContribution {
+        module_identity: module_identity.clone(),
+        contribution_id: format!("ttsr-{rule_id}"),
+        placement,
+        trust_class: TrustClass::TrustedStatic,
+        priority,
+        scope: scope.clone(),
+        content_ref: blob,
+        estimated_cost: (content.len() as u64).div_ceil(4).saturating_add(4),
+        provenance: provenance.to_owned(),
+    }
+}
+
+impl TtsrRuleEngine {
+    /// Evaluate registered [`crate::TtsrPatternKind::Judge`] rules against a completed output
+    /// using the configured pluggable [`TtsrRuleJudge`].
+    pub async fn evaluate_judged_output(
+        &self,
+        content: &str,
+        ctx: &TtsrStreamContext,
+    ) -> Result<TtsrStreamDecision, MiddlewareError> {
+        let Some(judge) = self.judge.as_ref() else {
+            return Ok(TtsrStreamDecision::empty(false));
+        };
+
+        let effective_limit = self.limits.max_input_bytes.min(MAX_JUDGE_CONTENT_BYTES);
+        let (bounded_content, truncated) = slice_utf8_bounded(content, effective_limit);
+
+        let mut decision = TtsrStreamDecision::empty(truncated);
+
+        // Pass 1: Evaluate ALL `DenyEffect` judge rules first, never gated by `RepeatMode`
+        // or `max_matches_per_eval`.
+        let mut has_matching_deny_judge_rule = false;
+        for compiled in &self.rules {
+            if !compiled.spec.enabled
+                || !compiled.is_deny()
+                || !compiled.has_judge_pattern()
+                || !compiled.matches_source(ctx.source)
+                || !compiled.matches_tool_filter(ctx.tool_id.as_deref())
+                || !compiled.matches_path_globs(&ctx.file_paths)
+            {
+                continue;
+            }
+            has_matching_deny_judge_rule = true;
+            self.evaluate_single_judge_rule(
+                judge.as_ref(),
+                compiled,
+                bounded_content,
+                ctx,
+                &mut decision,
+            )
+            .await?;
+        }
+
+        // Pass 2: Evaluate non-deny judge rules bounded by `max_matches_per_eval` and `RepeatMode`.
+        let mut matches_collected = 0usize;
+        for compiled in &self.rules {
+            if matches_collected >= self.limits.max_matches_per_eval {
+                break;
+            }
+            if !compiled.spec.enabled
+                || compiled.is_deny()
+                || !compiled.has_judge_pattern()
+                || !compiled.matches_source(ctx.source)
+                || !compiled.matches_tool_filter(ctx.tool_id.as_deref())
+                || !compiled.matches_path_globs(&ctx.file_paths)
+            {
+                continue;
+            }
+            if !self.is_rule_eligible(compiled) {
+                continue;
+            }
+            if self
+                .evaluate_single_judge_rule(
+                    judge.as_ref(),
+                    compiled,
+                    bounded_content,
+                    ctx,
+                    &mut decision,
+                )
+                .await?
+            {
+                matches_collected = matches_collected.saturating_add(1);
+            }
+        }
+
+        if truncated && self.limits.fail_closed_on_truncation && has_matching_deny_judge_rule {
+            self.apply_stream_truncation_fail_closed(
+                &mut decision,
+                format!(
+                    "TTSR judged output exceeded max judge scan bytes ({effective_limit}) while deny judge rules are active (fail-closed)"
+                ),
+            );
+        }
+
+        self.enqueue_decision_contributions(&decision.prompt_contributions);
+        Ok(decision)
+    }
+
+    async fn evaluate_single_judge_rule(
+        &self,
+        judge: &dyn TtsrRuleJudge,
+        compiled: &CompiledTtsrRule,
+        bounded_content: &str,
+        ctx: &TtsrStreamContext,
+        decision: &mut TtsrStreamDecision,
+    ) -> Result<bool, MiddlewareError> {
+        for pattern in &compiled.patterns {
+            let CompiledPattern::Judge(judge_pat) = pattern else {
+                continue;
+            };
+            if let Some(prefilter) = &judge_pat.prefilter {
+                if !prefilter.is_match(bounded_content) {
+                    continue;
+                }
+            }
+            let request = TtsrJudgeRequest {
+                rule_id: compiled.spec.rule_id.clone(),
+                question: judge_pat.question.clone(),
+                content_excerpt: bounded_content.to_owned(),
+                source: ctx.source,
+                tool_id: ctx.tool_id.clone(),
+                file_paths: ctx.file_paths.clone(),
+            };
+            let verdict = judge.judge_rule(&request).await.map_err(|err| {
+                MiddlewareError::JudgeEvaluationFailed {
+                    rule_id: compiled.spec.rule_id.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
+            if verdict.violated && verdict.confidence_bps >= judge_pat.threshold_bps {
+                let excerpt = verdict
+                    .rationale
+                    .unwrap_or_else(|| format!("judge confidence {} bps", verdict.confidence_bps));
+                self.record_and_apply_rule_match(compiled, ctx, Some(excerpt), decision);
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }

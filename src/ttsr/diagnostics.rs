@@ -423,7 +423,8 @@ impl TtsrRuleEngine {
     /// Dry-run `snippet` against every registered synchronous rule without mutating repeat
     /// history, queued contributions, or stream buffers (powers `oms ttsr test`).
     pub fn test_snippet(&self, snippet: &str, ctx: &TtsrStreamContext) -> TtsrSnippetTestReport {
-        let (bounded, input_truncated) = slice_utf8_bounded(snippet, self.limits.max_input_bytes);
+        let (bounded, mut input_truncated) =
+            slice_utf8_bounded(snippet, self.limits.max_input_bytes);
         let mut matched_rule_ids = Vec::new();
         let mut results = Vec::with_capacity(self.rules.len());
 
@@ -479,7 +480,9 @@ impl TtsrRuleEngine {
                 continue;
             }
 
-            if let Some(excerpt) = compiled.match_sync_texts(&[bounded], &ctx.file_paths) {
+            let outcome = compiled.match_sync_texts(&[bounded], &ctx.file_paths);
+            input_truncated |= outcome.truncated;
+            if let Some(excerpt) = outcome.excerpt {
                 matched_rule_ids.push(compiled.spec.rule_id.clone());
                 results.push(TtsrSnippetRuleResult {
                     rule_id: compiled.spec.rule_id.clone(),

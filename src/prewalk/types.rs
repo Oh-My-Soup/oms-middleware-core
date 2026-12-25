@@ -1,7 +1,9 @@
 //! Public data types, policy enums, validated plan artifacts, and checklist extraction helpers
 //! for [`crate::PrewalkController`].
 
-use oms_contracts::{AuthorizationBinding, BranchId, ContentDigest, SessionId, ThinkingEffort};
+use oms_contracts::{
+    AuthorizationBinding, BranchId, ContentDigest, ResourceHandleId, SessionId, ThinkingEffort,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -162,6 +164,12 @@ pub struct PrewalkConfig {
     /// Optional single plan file path permitted for writes during the prewalk planning phase.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_plan_write_path: Option<String>,
+    /// Optional opaque root handle confining plan writes during [`PrewalkPhase::Armed`]
+    /// (defaults to [`crate::DEFAULT_PLAN_SANDBOX_ROOT_HANDLE`], `"plan-sandbox"`).
+    ///
+    /// Must never be `"workspace"`, which remains strictly read-only throughout Prewalk planning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_plan_root_handle: Option<ResourceHandleId>,
 }
 
 impl Default for PrewalkConfig {
@@ -172,6 +180,7 @@ impl Default for PrewalkConfig {
             handoff_mode: AgentMode::Normal,
             offline_mode: false,
             allowed_plan_write_path: None,
+            allowed_plan_root_handle: None,
         }
     }
 }

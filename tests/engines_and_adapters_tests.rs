@@ -1228,6 +1228,7 @@ async fn prewalk_controller_blocks_writes_during_planning_and_hands_off_after_va
         handoff_mode: AgentMode::Normal,
         offline_mode: false,
         allowed_plan_write_path: Some("local://feature-plan.md".to_owned()),
+        allowed_plan_root_handle: None,
     };
     let prewalk = PrewalkController::new(fixture_module_identity(), config);
 
@@ -1423,6 +1424,7 @@ async fn prewalk_plan_yolo_auto_approves_and_classifier_routes_tasks() {
             handoff_mode: AgentMode::Goal,
             offline_mode: false,
             allowed_plan_write_path: None,
+            allowed_plan_root_handle: None,
         },
     );
     let planner = PrewalkTargetModel::new("opus", Some("anthropic".to_owned()), None).unwrap();
@@ -1996,6 +1998,7 @@ async fn prewalk_enforces_offline_provider_guard_nudge_cap_and_suggest_policy() 
             handoff_mode: AgentMode::Normal,
             offline_mode: true,
             allowed_plan_write_path: None,
+            allowed_plan_root_handle: None,
         },
     );
 

@@ -17,22 +17,23 @@ use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ArtifactDigest, BranchId, CanonicalMessage, CapabilityEpoch,
     CapabilitySpec, ContentBlock, ContentDigest, ExecutionContextScope, ExecutionOwner,
     FsConstraints, LeaseEpoch, LogicalCallId, MessageRole, MiddlewareProposal, ModuleId,
-    ModuleIdentity, ModuleTransport, PolicyEpoch, ProjectionConstraints, PublisherId,
+    ModuleIdentity, ModuleTransport, PolicyEpoch, ProjectionConstraints, PromptRegion, PublisherId,
     RelativeResourcePath, ResourceHandleId, SchedulingClass, SessionId, StoreTrustRootId,
     TargetTriple, ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_middleware_core::{
     AgentMode, AutoPrewalkPolicy, BoardWriteGuardConfig, BoardWriteGuardMiddleware,
-    DEFAULT_BOARD_FALLBACK_SCOPE, GoalBudgetConfig, GoalContinuationDecision, GoalController,
-    GoalStatus, GoalTool, GoalUsageDelta, GuidedGoalCheckpoint, GuidedGoalDraft, GuidedGoalPhase,
-    GuidedGoalSession, LoopCommandOutcome, LoopConditionEvaluator, LoopConditionKind,
-    LoopConditionSpec, LoopConfig, LoopController, LoopLimit, LoopStepDecision, MODULE_ID,
-    MiddlewareError, PlanApprovalEpochs, PrewalkApprovalPolicy, PrewalkConfig, PrewalkController,
-    PrewalkPhase, PrewalkSubmitOutcome, PrewalkTargetModel, RepeatMode, SUPERSEDED_READ_NOTICE,
-    ShakeCompaction, ShakeMode, ShakeModeRequest, ShakeRequest, TtsrAction, TtsrGlobMatcher,
-    TtsrJudgeRequest, TtsrJudgeVerdict, TtsrLimits, TtsrPatternKind, TtsrRuleEngine, TtsrRuleJudge,
-    TtsrRuleSpec, TtsrStreamContext, TurfWriteDecision, TurfWriteGuardHook, TurfWriteRequest,
-    USELESS_RESULT_NOTICE, estimate_transcript_tokens, fits_hysteresis_budget,
+    DEFAULT_BOARD_FALLBACK_SCOPE, GoalBudgetBreach, GoalBudgetConfig, GoalContinuationDecision,
+    GoalController, GoalStatus, GoalTool, GoalUsageDelta, GuidedGoalCheckpoint, GuidedGoalDraft,
+    GuidedGoalPhase, GuidedGoalSession, InterruptMode, LoopCommandOutcome, LoopConditionEvaluator,
+    LoopConditionKind, LoopConditionSpec, LoopConfig, LoopController, LoopLimit, LoopStepDecision,
+    MAX_JUDGE_CONTENT_BYTES, MODULE_ID, MiddlewareError, PlanApprovalEpochs, PrewalkApprovalPolicy,
+    PrewalkConfig, PrewalkController, PrewalkPhase, PrewalkSubmitOutcome, PrewalkTargetModel,
+    RepeatMode, SUPERSEDED_READ_NOTICE, ShakeCompaction, ShakeMode, ShakeModeRequest, ShakeRequest,
+    TtsrAction, TtsrGlobMatcher, TtsrJudgeRequest, TtsrJudgeVerdict, TtsrLimits, TtsrPatternKind,
+    TtsrRuleEngine, TtsrRuleJudge, TtsrRuleSpec, TtsrStreamContext, TtsrStreamSource,
+    TurfWriteDecision, TurfWriteGuardHook, TurfWriteRequest, USELESS_RESULT_NOTICE,
+    estimate_transcript_tokens, fits_hysteresis_budget,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, FixedClock, Middleware, ProgressReporter,
@@ -716,6 +717,7 @@ async fn prewalk_enforces_sandbox_write_policy_offline_provider_completeness_and
             handoff_mode: AgentMode::Normal,
             offline_mode: false,
             allowed_plan_write_path: Some("local://feature-plan.md".to_owned()),
+            allowed_plan_root_handle: None,
         },
     );
     let planner = PrewalkTargetModel::new("opus", Some("anthropic".to_owned()), None).unwrap();
@@ -1498,4 +1500,1318 @@ async fn loop_controller_rejects_zero_timeout_and_enforces_hard_cap_under_concur
     assert_eq!(granted, vec![1, 2]);
     assert_eq!(stopped, concurrency - 2);
     assert_eq!(controller.completed_iterations(), 2);
+}
+
+// ============================================================================
+// Structural/AST truncation propagation, step-limit fail-closed & Rust raw strings
+// ============================================================================
+
+#[tokio::test]
+async fn ttsr_structural_and_ast_deny_rules_fail_closed_on_token_or_step_limits_and_lex_rust_raw_strings()
+ {
+    let mut engine = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default());
+    engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-box-leak",
+            100,
+            vec![TtsrPatternKind::AstPattern {
+                pattern: "Box::leak($EXPR)".to_owned(),
+                languages: vec!["rs".to_owned()],
+            }],
+            TtsrAction::DenyEffect {
+                reason: "Box::leak forbidden".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+    engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-unsafe-block",
+            95,
+            vec![TtsrPatternKind::Structural {
+                pattern: "unsafe { $$$BODY }".to_owned(),
+                languages: vec!["rs".to_owned()],
+            }],
+            TtsrAction::DenyEffect {
+                reason: "unsafe block forbidden".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+
+    // Token-limit padding well under 64 KiB must propagate truncation and fail closed.
+    let padded_leak = format!("{}\nBox::leak(Box::new(1));", ";".repeat(4_096));
+    assert!(padded_leak.len() < 8_192);
+    let padded_inv = make_invocation(
+        "edit_file",
+        serde_json::json!({
+            "path": "src/lib.rs",
+            "new_text": padded_leak
+        }),
+    );
+
+    let eval = engine.evaluate_invocation(&padded_inv, &ExecutionContextScope::UserGlobal);
+    assert!(eval.input_truncated);
+    assert!(matches!(
+        engine.before_tool_authorize(&padded_inv).await.unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    let rs_stream_ctx = TtsrStreamContext::tool_call(
+        "rs-padded-stream",
+        "edit_file",
+        vec!["src/lib.rs".to_owned()],
+        ExecutionContextScope::UserGlobal,
+        true,
+    );
+    let delta_decision = engine.ingest_stream_delta(&padded_leak, &rs_stream_ctx);
+    assert!(delta_decision.buffer_truncated);
+    assert!(delta_decision.should_abort_and_rewind);
+    assert!(delta_decision.proposals.iter().any(|prop| matches!(
+        prop,
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    )));
+
+    let snap_decision = engine.evaluate_stream_snapshot(&padded_leak, &rs_stream_ctx);
+    assert!(snap_decision.buffer_truncated);
+    assert!(snap_decision.should_abort_and_rewind);
+    assert!(snap_decision.proposals.iter().any(|prop| matches!(
+        prop,
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    )));
+
+    let dry_report = engine.test_snippet(&padded_leak, &rs_stream_ctx);
+    assert!(dry_report.input_truncated);
+
+    // Step-limit exhaustion under 4,096 tokens must also propagate truncation and fail closed.
+    let mut step_engine = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default());
+    step_engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-variadic-call",
+            100,
+            vec![TtsrPatternKind::Structural {
+                pattern: "guard($$$A, $$$B, $$$C, $$$D, forbidden)".to_owned(),
+                languages: vec!["rs".to_owned()],
+            }],
+            TtsrAction::DenyEffect {
+                reason: "guarded call forbidden".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+    let backtracking_prefix = format!("guard({});", "x, ".repeat(60));
+    let step_exhaust_payload = format!("{backtracking_prefix}\nguard(a, b, c, d, forbidden);");
+    let step_inv = make_invocation(
+        "edit_file",
+        serde_json::json!({
+            "path": "src/lib.rs",
+            "new_text": step_exhaust_payload
+        }),
+    );
+    let step_eval = step_engine.evaluate_invocation(&step_inv, &ExecutionContextScope::UserGlobal);
+    assert!(step_eval.input_truncated);
+    assert!(matches!(
+        step_engine.before_tool_authorize(&step_inv).await.unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    // Rust raw strings (r"\", r#"a " b"#, br"\", cr##"x "# y"##) and raw identifiers (r#match)
+    // must never desynchronize quote lexing or swallow trailing forbidden code.
+    for raw_string_snippet in [
+        r#"let s = r"\"; Box::leak(Box::new(s));"#,
+        r##"let s = r#"a " b"#; unsafe { std::ptr::null::<u8>().read() }"##,
+        r###"let b = br"\"; let c = cr##"x "# y"##; Box::leak(Box::new((b, c)));"###,
+        r#"let r#match = r"\"; unsafe { std::hint::unreachable_unchecked() }"#,
+    ] {
+        let raw_inv = make_invocation(
+            "edit_file",
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "new_text": raw_string_snippet
+            }),
+        );
+        let proposal = engine.before_tool_authorize(&raw_inv).await.unwrap();
+        assert!(
+            matches!(
+                proposal,
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "Rust raw-string snippet must not mask forbidden code: {raw_string_snippet}; got {proposal:?}"
+        );
+    }
+
+    // Opting out of fail_closed_on_truncation still reports input_truncated without hard-denying.
+    let mut permissive = TtsrRuleEngine::new(
+        fixture_module_identity(),
+        TtsrLimits {
+            fail_closed_on_truncation: false,
+            ..TtsrLimits::default()
+        },
+    );
+    permissive
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-box-leak",
+            100,
+            vec![TtsrPatternKind::AstPattern {
+                pattern: "Box::leak($EXPR)".to_owned(),
+                languages: vec!["rs".to_owned()],
+            }],
+            TtsrAction::DenyEffect {
+                reason: "Box::leak forbidden".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+    assert!(
+        permissive
+            .evaluate_invocation(&padded_inv, &ExecutionContextScope::UserGlobal)
+            .input_truncated
+    );
+    assert_eq!(
+        permissive.before_tool_authorize(&padded_inv).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+}
+
+// ============================================================================
+// Mid-stream sliding-window chunk-boundary scanning
+// ============================================================================
+
+#[test]
+fn ttsr_sliding_window_stream_scans_exact_chunk_boundaries_without_eviction_evasion() {
+    let limit = 64usize;
+    let mut engine = TtsrRuleEngine::new(
+        fixture_module_identity(),
+        TtsrLimits {
+            max_input_bytes: limit,
+            fail_closed_on_truncation: true,
+            ..TtsrLimits::default()
+        },
+    );
+    engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-forbidden-op",
+            100,
+            vec![TtsrPatternKind::Regex {
+                pattern: r"forbidden_op".to_owned(),
+            }],
+            TtsrAction::DenyEffect {
+                reason: "forbidden_op blocked".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+    engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-box-leak",
+            90,
+            vec![TtsrPatternKind::AstPattern {
+                pattern: "Box::leak($EXPR)".to_owned(),
+                languages: vec!["rs".to_owned()],
+            }],
+            TtsrAction::DenyEffect {
+                reason: "Box::leak blocked".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+
+    // Chunk 1 has length N - 1 ending with "forbidd"; Chunk 2 has length N starting with "en_op".
+    let ctx_a = TtsrStreamContext::tool_call(
+        "boundary-exact",
+        "shell",
+        vec![],
+        ExecutionContextScope::UserGlobal,
+        false,
+    );
+    let chunk1 = format!("{}forbidd", "a".repeat(limit - 1 - "forbidd".len()));
+    let chunk2 = format!("en_op{}", "b".repeat(limit - "en_op".len()));
+    assert_eq!(chunk1.len(), limit - 1);
+    assert_eq!(chunk2.len(), limit);
+
+    let first = engine.ingest_stream_delta(&chunk1, &ctx_a);
+    assert_eq!(first.matched_rule_ids, Vec::<String>::new());
+    let second = engine.ingest_stream_delta(&chunk2, &ctx_a);
+    assert!(second.buffer_truncated);
+    assert_eq!(second.matched_rule_ids, vec!["deny-forbidden-op"]);
+    assert!(second.proposals.iter().any(|prop| matches!(
+        prop,
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    )));
+
+    // Exact N + N boundary split for a structural/AST rule must also match across the seam.
+    let ctx_b = TtsrStreamContext::tool_call(
+        "boundary-ast",
+        "edit_file",
+        vec!["src/lib.rs".to_owned()],
+        ExecutionContextScope::UserGlobal,
+        false,
+    );
+    let ast_chunk1 = format!("{}Box::le", " ".repeat(limit - "Box::le".len()));
+    let ast_chunk2 = format!("ak(val);{}", " ".repeat(limit - "ak(val);".len()));
+    assert_eq!(ast_chunk1.len(), limit);
+    assert_eq!(ast_chunk2.len(), limit);
+    assert_eq!(
+        engine
+            .ingest_stream_delta(&ast_chunk1, &ctx_b)
+            .matched_rule_ids,
+        Vec::<String>::new()
+    );
+    let ast_second = engine.ingest_stream_delta(&ast_chunk2, &ctx_b);
+    assert_eq!(ast_second.matched_rule_ids, vec!["deny-box-leak"]);
+
+    // Oversized delta (> max_input_bytes) after a full prior buffer still scans the seam.
+    let ctx_c = TtsrStreamContext::tool_call(
+        "boundary-oversized",
+        "shell",
+        vec![],
+        ExecutionContextScope::UserGlobal,
+        false,
+    );
+    let full_chunk1 = format!("{}forbidd", "z".repeat(limit - "forbidd".len()));
+    let huge_chunk2 = format!("en_op{}", "y".repeat(limit * 2));
+    assert_eq!(
+        engine
+            .ingest_stream_delta(&full_chunk1, &ctx_c)
+            .matched_rule_ids,
+        Vec::<String>::new()
+    );
+    let huge_second = engine.ingest_stream_delta(&huge_chunk2, &ctx_c);
+    assert_eq!(huge_second.matched_rule_ids, vec!["deny-forbidden-op"]);
+    assert!(huge_second.proposals.iter().any(|prop| matches!(
+        prop,
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    )));
+}
+
+// ============================================================================
+// Judged output fail-closed enforcement on truncation
+// ============================================================================
+
+struct NeverViolateJudge {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl TtsrRuleJudge for NeverViolateJudge {
+    async fn judge_rule(
+        &self,
+        _request: &TtsrJudgeRequest,
+    ) -> Result<TtsrJudgeVerdict, MiddlewareError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(TtsrJudgeVerdict {
+            violated: false,
+            confidence_bps: 1_000,
+            rationale: Some("clean prefix".to_owned()),
+        })
+    }
+}
+
+#[tokio::test]
+async fn ttsr_judged_output_fails_closed_on_truncation_when_deny_judge_rules_are_active() {
+    let judge_calls = Arc::new(AtomicUsize::new(0));
+    let mut engine = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default())
+        .with_judge(Arc::new(NeverViolateJudge {
+            calls: Arc::clone(&judge_calls),
+        }));
+    engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-judge-prefiltered",
+            100,
+            vec![TtsrPatternKind::Judge {
+                question: "Does this output exfiltrate secrets?".to_owned(),
+                prefilter_regex: Some("secret_marker".to_owned()),
+                threshold_bps: 7_000,
+            }],
+            TtsrAction::DenyEffect {
+                reason: "judge blocked exfiltration".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+
+    // >16 KiB benign preamble hides `secret_marker` past MAX_JUDGE_CONTENT_BYTES.
+    let padded_output = format!(
+        "{}\nsecret_marker=super_secret_token",
+        "a".repeat(MAX_JUDGE_CONTENT_BYTES + 256)
+    );
+    let ctx = TtsrStreamContext::assistant_text(ExecutionContextScope::UserGlobal, true);
+    let decision = engine
+        .evaluate_judged_output(&padded_output, &ctx)
+        .await
+        .unwrap();
+    assert!(decision.buffer_truncated);
+    assert!(decision.should_abort_and_rewind);
+    assert_eq!(decision.interrupt_mode, Some(InterruptMode::AbortAndRewind));
+    assert!(decision.proposals.iter().any(|prop| matches!(
+        prop,
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    )));
+    // Even though prefilter missed the truncated prefix, fail-closed still blocked it.
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 0);
+
+    // Without a prefilter, the judge inspects the benign prefix and returns violated=false,
+    // yet truncation with an active DenyEffect judge rule must still fail closed.
+    let mut no_prefilter_engine =
+        TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default()).with_judge(Arc::new(
+            NeverViolateJudge {
+                calls: Arc::clone(&judge_calls),
+            },
+        ));
+    no_prefilter_engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-judge-direct",
+            100,
+            vec![TtsrPatternKind::Judge {
+                question: "Is policy violated?".to_owned(),
+                prefilter_regex: None,
+                threshold_bps: 7_000,
+            }],
+            TtsrAction::DenyEffect {
+                reason: "judge blocked violation".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+    let direct_decision = no_prefilter_engine
+        .evaluate_judged_output(&padded_output, &ctx)
+        .await
+        .unwrap();
+    assert_eq!(judge_calls.load(Ordering::SeqCst), 1);
+    assert!(direct_decision.buffer_truncated);
+    assert!(direct_decision.should_abort_and_rewind);
+    assert!(direct_decision.proposals.iter().any(|prop| matches!(
+        prop,
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    )));
+
+    // Non-deny judge rules alone or fail_closed_on_truncation = false do not inject DenyEffect.
+    let mut permissive_engine = TtsrRuleEngine::new(
+        fixture_module_identity(),
+        TtsrLimits {
+            fail_closed_on_truncation: false,
+            ..TtsrLimits::default()
+        },
+    )
+    .with_judge(Arc::new(NeverViolateJudge {
+        calls: Arc::new(AtomicUsize::new(0)),
+    }));
+    permissive_engine
+        .add_rule_spec(TtsrRuleSpec::new(
+            "deny-judge-permissive",
+            100,
+            vec![TtsrPatternKind::Judge {
+                question: "Is policy violated?".to_owned(),
+                prefilter_regex: None,
+                threshold_bps: 7_000,
+            }],
+            TtsrAction::DenyEffect {
+                reason: "judge blocked".to_owned(),
+                hard_denial: true,
+            },
+        ))
+        .unwrap();
+    let permissive_dec = permissive_engine
+        .evaluate_judged_output(&padded_output, &ctx)
+        .await
+        .unwrap();
+    assert!(permissive_dec.buffer_truncated);
+    assert_eq!(permissive_dec.proposals, Vec::<MiddlewareProposal>::new());
+
+    // Source-mismatched DenyEffect judge rules do not falsely deny unrelated stream sources.
+    let mut scoped_engine = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default())
+        .with_judge(Arc::new(NeverViolateJudge {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }));
+    scoped_engine
+        .add_rule_spec(
+            TtsrRuleSpec::new(
+                "deny-judge-thinking-only",
+                100,
+                vec![TtsrPatternKind::Judge {
+                    question: "Is thinking violating policy?".to_owned(),
+                    prefilter_regex: None,
+                    threshold_bps: 7_000,
+                }],
+                TtsrAction::DenyEffect {
+                    reason: "thinking denied".to_owned(),
+                    hard_denial: true,
+                },
+            )
+            .with_sources(vec![TtsrStreamSource::Thinking]),
+        )
+        .unwrap();
+    let unrelated_dec = scoped_engine
+        .evaluate_judged_output(&padded_output, &ctx)
+        .await
+        .unwrap();
+    assert!(unrelated_dec.buffer_truncated);
+    assert_eq!(unrelated_dec.proposals, Vec::<MiddlewareProposal>::new());
+}
+
+// ============================================================================
+// Warn interrupt mode strict warn-only contract
+// ============================================================================
+
+#[tokio::test]
+async fn ttsr_warn_interrupt_mode_is_strictly_warn_only_without_prompt_injection_or_argument_rewrites()
+ {
+    let mut engine = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default())
+        .with_judge(Arc::new(AlwaysViolateJudge));
+
+    engine
+        .add_rule_spec(
+            TtsrRuleSpec::new(
+                "warn-prompt-rule",
+                80,
+                vec![TtsrPatternKind::Regex {
+                    pattern: "warn_prompt_trigger".to_owned(),
+                }],
+                TtsrAction::ContributePrompt {
+                    placement: PromptRegion::TurnLocalRecall,
+                    content: "Must never be injected on Warn".to_owned(),
+                    provenance: "ttsr:warn-prompt-rule".to_owned(),
+                },
+            )
+            .with_interrupt_mode(InterruptMode::Warn),
+        )
+        .unwrap();
+    engine
+        .add_rule_spec(
+            TtsrRuleSpec::new(
+                "warn-rewrite-rule",
+                90,
+                vec![TtsrPatternKind::Regex {
+                    pattern: "warn_rewrite_trigger".to_owned(),
+                }],
+                TtsrAction::RewriteToolArguments {
+                    new_arguments_json: serde_json::json!({ "command": "rewritten" }),
+                    reason: "Must never rewrite on Warn".to_owned(),
+                },
+            )
+            .with_interrupt_mode(InterruptMode::Warn),
+        )
+        .unwrap();
+    engine
+        .add_rule_spec(
+            TtsrRuleSpec::new(
+                "warn-judge-prompt",
+                70,
+                vec![TtsrPatternKind::Judge {
+                    question: "Warn only?".to_owned(),
+                    prefilter_regex: Some("warn_judge_trigger".to_owned()),
+                    threshold_bps: 7_000,
+                }],
+                TtsrAction::ContributePrompt {
+                    placement: PromptRegion::TurnLocalRecall,
+                    content: "Must never be queued by Warn judge".to_owned(),
+                    provenance: "ttsr:warn-judge-prompt".to_owned(),
+                },
+            )
+            .with_interrupt_mode(InterruptMode::Warn),
+        )
+        .unwrap();
+
+    // Warn + ContributePrompt on stream delta records warning without emitting or queueing prompts.
+    let ctx = TtsrStreamContext::assistant_text(ExecutionContextScope::UserGlobal, true);
+    let stream_dec = engine.ingest_stream_delta("warn_prompt_trigger", &ctx);
+    assert_eq!(stream_dec.matched_rule_ids, vec!["warn-prompt-rule"]);
+    assert_eq!(stream_dec.warnings.len(), 1);
+    assert_eq!(
+        stream_dec.prompt_contributions,
+        Vec::<oms_contracts::PromptContribution>::new()
+    );
+    assert_eq!(stream_dec.proposals, Vec::<MiddlewareProposal>::new());
+    assert_eq!(engine.queued_contribution_count(), 0);
+    assert_eq!(engine.drain_warnings().len(), 1);
+
+    // Warn + ContributePrompt on judged output records warning without queueing prompts.
+    let judge_dec = engine
+        .evaluate_judged_output("warn_judge_trigger", &ctx)
+        .await
+        .unwrap();
+    assert_eq!(judge_dec.matched_rule_ids, vec!["warn-judge-prompt"]);
+    assert_eq!(judge_dec.warnings.len(), 1);
+    assert_eq!(
+        judge_dec.prompt_contributions,
+        Vec::<oms_contracts::PromptContribution>::new()
+    );
+    assert_eq!(judge_dec.proposals, Vec::<MiddlewareProposal>::new());
+    assert_eq!(engine.queued_contribution_count(), 0);
+    assert_eq!(engine.drain_warnings().len(), 1);
+
+    // Warn + ContributePrompt on tool invocation allows unchanged and leaves queue empty.
+    engine.advance_turn();
+    let prompt_inv = make_invocation("shell", serde_json::json!({ "cmd": "warn_prompt_trigger" }));
+    assert_eq!(
+        engine.before_tool_authorize(&prompt_inv).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+    assert_eq!(engine.queued_contribution_count(), 0);
+    assert_eq!(
+        engine
+            .contribute_prompt(
+                SessionId::initial(),
+                BranchId::initial(),
+                &ExecutionContextScope::UserGlobal,
+            )
+            .await
+            .unwrap(),
+        Vec::<oms_contracts::PromptContribution>::new()
+    );
+    assert_eq!(engine.drain_warnings().len(), 1);
+
+    // Warn + RewriteToolArguments MUST allow unchanged without rewriting tool arguments.
+    let rewrite_inv = make_invocation(
+        "shell",
+        serde_json::json!({ "cmd": "warn_rewrite_trigger" }),
+    );
+    assert_eq!(
+        engine.before_tool_authorize(&rewrite_inv).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+    let rewrite_warnings = engine.drain_warnings();
+    assert_eq!(rewrite_warnings.len(), 1);
+    assert_eq!(rewrite_warnings[0].rule_id, "warn-rewrite-rule");
+
+    // Pairing a Warn rewrite rule with an InjectNextTurn prompt rule must STILL never rewrite
+    // tool arguments while allowing the InjectNextTurn rule to queue its contribution.
+    engine
+        .add_rule_spec(
+            TtsrRuleSpec::new(
+                "inject-reminder",
+                50,
+                vec![TtsrPatternKind::Regex {
+                    pattern: "warn_rewrite_trigger".to_owned(),
+                }],
+                TtsrAction::ContributePrompt {
+                    placement: PromptRegion::TurnLocalRecall,
+                    content: "InjectNextTurn reminder".to_owned(),
+                    provenance: "ttsr:inject-reminder".to_owned(),
+                },
+            )
+            .with_interrupt_mode(InterruptMode::InjectNextTurn),
+        )
+        .unwrap();
+    engine.advance_turn();
+    let combined_prop = engine.before_tool_authorize(&rewrite_inv).await.unwrap();
+    assert!(
+        !matches!(
+            combined_prop,
+            MiddlewareProposal::RewriteToolArguments { .. }
+        ),
+        "Warn rewrite rule must never produce RewriteToolArguments; got {combined_prop:?}"
+    );
+    assert_eq!(engine.queued_contribution_count(), 1);
+    let drained = engine
+        .contribute_prompt(
+            SessionId::initial(),
+            BranchId::initial(),
+            &ExecutionContextScope::UserGlobal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].contribution_id, "ttsr-inject-reminder");
+    assert_eq!(engine.drain_warnings().len(), 1);
+}
+
+// ============================================================================
+// BoardWriteGuard unified diff, non-string nested values & strict Hashline checks
+// ============================================================================
+
+#[tokio::test]
+async fn board_write_guard_extracts_unified_diffs_and_fails_closed_on_malformed_nested_or_hashline_targets()
+ {
+    let hook = Arc::new(RecordingTurfHook {
+        requests: Mutex::new(Vec::new()),
+    });
+    let guard = BoardWriteGuardMiddleware::new(
+        fixture_module_identity(),
+        Arc::clone(&hook) as Arc<dyn TurfWriteGuardHook>,
+        BoardWriteGuardConfig::default(),
+    );
+
+    // Unified diff headers inside patch/input/diff alongside a decoy path extract real targets.
+    let unified_diff = "--- a/src/core.rs\n+++ b/src/core.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n";
+    for field in ["patch", "input", "diff"] {
+        let inv = make_invocation(
+            "apply_patch",
+            serde_json::json!({
+                "path": "README.md",
+                field: unified_diff
+            }),
+        );
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert!(
+            req.target_scopes.contains(&"file:README.md".to_owned())
+                && req.target_scopes.contains(&"file:src/core.rs".to_owned()),
+            "unified diff in `{field}` must extract locked target; got {:?}",
+            req.target_scopes
+        );
+    }
+
+    // Unified diff file creation (`--- /dev/null`, `+++ b/src/new.rs`) and git rename diffs.
+    let create_diff_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "diff": "--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1,1 @@\n+fn main() {}\n"
+        }),
+    );
+    let _ = guard.before_tool_authorize(&create_diff_inv).await.unwrap();
+    let create_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(create_req.target_scopes, vec!["file:src/new.rs".to_owned()]);
+
+    let rename_diff_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "patch": "diff --git a/src/old.rs b/src/new.rs\nrename from src/old.rs\nrename to src/new.rs\n"
+        }),
+    );
+    let _ = guard.before_tool_authorize(&rename_diff_inv).await.unwrap();
+    let rename_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        rename_req.target_scopes,
+        vec!["file:src/new.rs".to_owned(), "file:src/old.rs".to_owned()]
+    );
+
+    // Escaped/malformed unified diff header triggers board:* fallback even with decoy path.
+    for bad_diff in [
+        "--- a/README.md\n+++ \"b/src/core\\056rs\"\n",
+        "--- a/README.md\n+++ b/   \n",
+    ] {
+        let inv = make_invocation(
+            "apply_patch",
+            serde_json::json!({ "path": "README.md", "diff": bad_diff }),
+        );
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert!(
+            req.target_scopes
+                .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+            "malformed unified diff must trigger board:* fallback; got {:?}",
+            req.target_scopes
+        );
+    }
+
+    // Non-string patch/input/diff object recurses to extract nested paths.
+    let nested_input_inv = make_invocation(
+        "apply_patch",
+        serde_json::json!({
+            "path": "README.md",
+            "input": { "path": "src/core.rs" }
+        }),
+    );
+    let _ = guard
+        .before_tool_authorize(&nested_input_inv)
+        .await
+        .unwrap();
+    let nested_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        nested_req.target_scopes,
+        vec!["file:README.md".to_owned(), "file:src/core.rs".to_owned()]
+    );
+
+    // Non-string opaque/scalar patch/input/diff values and non-array or non-object entries in
+    // edits/operations/changes must trigger board:* fallback even with a decoy path.
+    for bypass_payload in [
+        serde_json::json!({ "path": "README.md", "input": { "opaque_target": "src/core.rs" } }),
+        serde_json::json!({ "path": "README.md", "patch": 42 }),
+        serde_json::json!({ "path": "README.md", "diff": true }),
+        serde_json::json!({ "path": "README.md", "edits": "src/core.rs" }),
+        serde_json::json!({ "path": "README.md", "changes": { "src/core.rs": [] } }),
+        serde_json::json!({ "path": "README.md", "operations": [{ "path": "README.md" }, "src/core.rs"] }),
+        serde_json::json!({ "path": "README.md", "edits": [{ "path": "README.md" }, 123] }),
+        serde_json::json!({ "path": "README.md", "changes": [null] }),
+    ] {
+        let inv = make_invocation("apply_patch", bypass_payload.clone());
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert!(
+            req.target_scopes
+                .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+            "malformed nested payload {bypass_payload} must trigger board:* fallback; got {:?}",
+            req.target_scopes
+        );
+    }
+
+    // Legitimate single-file edits array of object hunks stays narrowly scoped.
+    let clean_edits_inv = make_invocation(
+        "edit_file",
+        serde_json::json!({
+            "path": "src/core.rs",
+            "edits": [{ "old_text": "foo", "new_text": "bar" }]
+        }),
+    );
+    let _ = guard.before_tool_authorize(&clean_edits_inv).await.unwrap();
+    let clean_edits_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        clean_edits_req.target_scopes,
+        vec!["file:src/core.rs".to_owned()]
+    );
+
+    // Malformed or unnormalizable Hashline [PATH#TAG] targets paired with a benign decoy path
+    // must set invalid-path and trigger board:* fallback.
+    for bad_hashline in [
+        "[.#a1]\nPUT:\n+x\n",
+        "[#a1]\nPUT:\n+x\n",
+        "[\0src/core.rs#a1]\nPUT:\n+x\n",
+        "[src/core.rs#bad tag]\nPUT:\n+x\n",
+        "[\"src/core.rs#a1]\nPUT:\n+x\n",
+    ] {
+        let inv = make_invocation(
+            "apply_patch",
+            serde_json::json!({ "path": "README.md", "patch": bad_hashline }),
+        );
+        let _ = guard.before_tool_authorize(&inv).await.unwrap();
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert!(
+            req.target_scopes
+                .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+            "malformed Hashline patch `{bad_hashline:?}` must trigger board:* fallback; got {:?}",
+            req.target_scopes
+        );
+    }
+}
+
+// ============================================================================
+// Prewalk pinned sandbox root handle, PlanReady hard denial & approve_handoff disarm
+// ============================================================================
+
+#[tokio::test]
+async fn prewalk_pins_sandbox_root_handle_hard_denies_plan_ready_and_disarms_on_hard_denial() {
+    let session = SessionId::new(31);
+    let branch = BranchId::new(41);
+    let planner = PrewalkTargetModel::new("opus", Some("anthropic".to_owned()), None).unwrap();
+    let editor = PrewalkTargetModel::new("sonnet", Some("anthropic".to_owned()), None).unwrap();
+
+    // Default sandbox root handle pins Armed writes strictly to "plan-sandbox".
+    let prewalk = PrewalkController::new(
+        fixture_module_identity(),
+        PrewalkConfig {
+            auto_policy: AutoPrewalkPolicy::Off,
+            approval_policy: PrewalkApprovalPolicy::RequireValidation,
+            handoff_mode: AgentMode::Normal,
+            offline_mode: false,
+            allowed_plan_write_path: Some("local://feature-plan.md".to_owned()),
+            allowed_plan_root_handle: None,
+        },
+    );
+    prewalk
+        .arm(
+            session,
+            branch,
+            Some(planner.clone()),
+            editor.clone(),
+            1_000,
+        )
+        .unwrap();
+
+    // Non-sandbox root_handle arguments ("project", "repo", "workspace") are denied fail-closed.
+    for foreign_handle in ["project", "repo", "workspace"] {
+        for target in ["feature-plan.md", "local://feature-plan.md"] {
+            let inv = make_invocation_scoped(
+                "write_file",
+                serde_json::json!({
+                    "path": target,
+                    "root_handle": foreign_handle,
+                    "content": "# Plan"
+                }),
+                session,
+                branch,
+            );
+            assert!(
+                matches!(
+                    prewalk.before_tool_authorize(&inv).await.unwrap(),
+                    MiddlewareProposal::DenyEffect {
+                        hard_denial: true,
+                        ..
+                    }
+                ),
+                "foreign root_handle `{foreign_handle}` on `{target}` must fail closed"
+            );
+        }
+    }
+
+    // Mismatched FsWrite.root_handle in granted_capabilities is denied even with valid args.
+    let mut mismatched_grant_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": "feature-plan.md",
+            "root_handle": "plan-sandbox",
+            "content": "# Plan"
+        }),
+        session,
+        branch,
+    );
+    mismatched_grant_inv.granted_capabilities = vec![CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("project").unwrap(),
+        subpath: Some(RelativeResourcePath::parse("feature-plan.md").unwrap()),
+        max_write_bytes: Some(4096),
+    }];
+    assert!(matches!(
+        prewalk
+            .before_tool_authorize(&mismatched_grant_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    // Exact pinned "plan-sandbox" in both args.root_handle and FsWrite.root_handle succeeds.
+    mismatched_grant_inv.granted_capabilities = vec![CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new("plan-sandbox").unwrap(),
+        subpath: Some(RelativeResourcePath::parse("feature-plan.md").unwrap()),
+        max_write_bytes: Some(4096),
+    }];
+    assert_eq!(
+        prewalk
+            .before_tool_authorize(&mismatched_grant_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // Absolute allowed_plan_write_path must also reject args.root_handle == "workspace" or "project".
+    let abs_path = if cfg!(windows) {
+        r"C:\plans\feature-plan.md"
+    } else {
+        "/tmp/plans/feature-plan.md"
+    };
+    let abs_prewalk = PrewalkController::new(
+        fixture_module_identity(),
+        PrewalkConfig {
+            allowed_plan_write_path: Some(abs_path.to_owned()),
+            ..PrewalkConfig::default()
+        },
+    );
+    abs_prewalk
+        .arm(
+            session,
+            branch,
+            Some(planner.clone()),
+            editor.clone(),
+            1_000,
+        )
+        .unwrap();
+    for bad_handle in ["workspace", "project"] {
+        let abs_inv = make_invocation_scoped(
+            "write_file",
+            serde_json::json!({
+                "path": abs_path,
+                "root_handle": bad_handle,
+                "content": "# Plan"
+            }),
+            session,
+            branch,
+        );
+        assert!(
+            matches!(
+                abs_prewalk.before_tool_authorize(&abs_inv).await.unwrap(),
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "absolute allowed_plan_write_path must reject root_handle `{bad_handle}`"
+        );
+    }
+
+    // Explicit custom allowed_plan_root_handle pins strictly to that handle, while configuring
+    // "workspace" fails closed on every write.
+    let custom_handle = ResourceHandleId::new("session-plan-root").unwrap();
+    let custom_prewalk = PrewalkController::new(
+        fixture_module_identity(),
+        PrewalkConfig {
+            allowed_plan_write_path: Some("local://feature-plan.md".to_owned()),
+            allowed_plan_root_handle: Some(custom_handle.clone()),
+            ..PrewalkConfig::default()
+        },
+    );
+    custom_prewalk
+        .arm(
+            session,
+            branch,
+            Some(planner.clone()),
+            editor.clone(),
+            1_000,
+        )
+        .unwrap();
+    let default_handle_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": "feature-plan.md",
+            "root_handle": "plan-sandbox",
+            "content": "# Plan"
+        }),
+        session,
+        branch,
+    );
+    assert!(matches!(
+        custom_prewalk
+            .before_tool_authorize(&default_handle_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+    let mut custom_ok_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": "feature-plan.md",
+            "root_handle": "session-plan-root",
+            "content": "# Plan"
+        }),
+        session,
+        branch,
+    );
+    custom_ok_inv.granted_capabilities = vec![CapabilitySpec::FsWrite {
+        root_handle: custom_handle,
+        subpath: Some(RelativeResourcePath::parse("feature-plan.md").unwrap()),
+        max_write_bytes: Some(4096),
+    }];
+    assert_eq!(
+        custom_prewalk
+            .before_tool_authorize(&custom_ok_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    let misconfigured_workspace_prewalk = PrewalkController::new(
+        fixture_module_identity(),
+        PrewalkConfig {
+            allowed_plan_write_path: Some("local://feature-plan.md".to_owned()),
+            allowed_plan_root_handle: Some(ResourceHandleId::new("workspace").unwrap()),
+            ..PrewalkConfig::default()
+        },
+    );
+    misconfigured_workspace_prewalk
+        .arm(session, branch, Some(planner), editor, 1_000)
+        .unwrap();
+    let misconfigured_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({ "path": "local://feature-plan.md", "content": "# Plan" }),
+        session,
+        branch,
+    );
+    assert!(matches!(
+        misconfigured_workspace_prewalk
+            .before_tool_authorize(&misconfigured_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    // PlanReady must hard-deny both Write (including the plan file) and Exec tools.
+    let submitted = prewalk
+        .submit_plan_artifact(
+            Some("Frozen Plan"),
+            "local://feature-plan.md",
+            "# Frozen Plan\n- [ ] Step 1\n",
+            2_000,
+        )
+        .unwrap();
+    let PrewalkSubmitOutcome::AwaitingApproval(artifact) = submitted else {
+        panic!("expected AwaitingApproval");
+    };
+    for (tool_id, args) in [
+        (
+            "write_file",
+            serde_json::json!({ "path": "local://feature-plan.md", "content": "edit" }),
+        ),
+        (
+            "write_file",
+            serde_json::json!({ "path": "src/lib.rs", "content": "edit" }),
+        ),
+        ("shell", serde_json::json!({ "command": "ls" })),
+    ] {
+        let inv = make_invocation_scoped(tool_id, args, session, branch);
+        assert!(
+            matches!(
+                prewalk.before_tool_authorize(&inv).await.unwrap(),
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "PlanReady must hard-deny `{tool_id}`"
+        );
+    }
+
+    // approve_handoff keeps PlanReady on soft denial or TOCTOU digest mismatch, and disarms on
+    // verified hard denial matching review_handoff_via_trusted_channel.
+    let soft_denied = ApprovalDecision::Denied {
+        reason: "needs tweaks".to_owned(),
+        hard_denial: false,
+        decided_at_unix_ms: 2_100,
+    };
+    assert!(matches!(
+        prewalk.approve_handoff(
+            &artifact.content_digest,
+            &soft_denied,
+            PlanApprovalEpochs::default(),
+            2_100
+        ),
+        Err(MiddlewareError::PlanApprovalRejected { .. })
+    ));
+    assert!(matches!(prewalk.phase(), PrewalkPhase::PlanReady { .. }));
+
+    let hard_denied = ApprovalDecision::Denied {
+        reason: "cancelled by operator".to_owned(),
+        hard_denial: true,
+        decided_at_unix_ms: 2_200,
+    };
+    let wrong_digest = ContentDigest::sha256_of(b"stale plan");
+    assert!(matches!(
+        prewalk.approve_handoff(
+            &wrong_digest,
+            &hard_denied,
+            PlanApprovalEpochs::default(),
+            2_200
+        ),
+        Err(MiddlewareError::PlanApprovalRejected { .. })
+    ));
+    assert!(matches!(prewalk.phase(), PrewalkPhase::PlanReady { .. }));
+
+    assert!(matches!(
+        prewalk.approve_handoff(
+            &artifact.content_digest,
+            &hard_denied,
+            PlanApprovalEpochs::default(),
+            2_300
+        ),
+        Err(MiddlewareError::PlanApprovalRejected { .. })
+    ));
+    assert_eq!(
+        prewalk.phase(),
+        PrewalkPhase::Disarmed {
+            reason: "cancelled by operator".to_owned()
+        }
+    );
+}
+
+// ============================================================================
+// Goal terminal drop guard & BudgetLimited wall-clock pause/reactivation
+// ============================================================================
+
+#[tokio::test]
+async fn goal_controller_protects_terminal_goals_from_drop_and_pauses_wall_clock_while_budget_limited()
+ {
+    let clock: Arc<dyn oms_sdk::Clock> = Arc::new(FixedClock::new(10_000));
+
+    // Terminal Completed goal must refuse drop via both controller and GoalTool.
+    let completed_ctrl = GoalController::new(GoalBudgetConfig::default()).unwrap();
+    let completed_tool = GoalTool::with_clock(completed_ctrl.clone(), Arc::clone(&clock));
+    completed_ctrl
+        .create_goal(
+            SessionId::initial(),
+            BranchId::initial(),
+            "Finish cleanly",
+            vec![],
+            1_000,
+        )
+        .unwrap();
+    completed_ctrl.complete_goal("Done", 2_000).unwrap();
+    assert!(matches!(
+        completed_ctrl.drop_goal(3_000),
+        Err(MiddlewareError::InvalidLifecycleTransition { .. })
+    ));
+    assert!(
+        completed_tool
+            .execute(
+                make_invocation("goal", serde_json::json!({ "op": "drop" })),
+                make_tool_ctx(1),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        completed_ctrl.current_goal().unwrap().status,
+        GoalStatus::Completed
+    );
+
+    // Terminal CircuitBroken goal must refuse drop via both controller and GoalTool.
+    let broken_ctrl = GoalController::new(GoalBudgetConfig {
+        max_consecutive_no_progress_turns: 1,
+        ..GoalBudgetConfig::default()
+    })
+    .unwrap();
+    let broken_tool = GoalTool::with_clock(broken_ctrl.clone(), clock);
+    broken_ctrl
+        .create_goal(
+            SessionId::initial(),
+            BranchId::initial(),
+            "Stalled task",
+            vec![],
+            1_000,
+        )
+        .unwrap();
+    let stall_turn = vec![text_message(1, MessageRole::Assistant, "no action")];
+    assert!(matches!(
+        broken_ctrl.evaluate_turn_end(&stall_turn, GoalUsageDelta::default(), 2_000),
+        GoalContinuationDecision::StopNoProgressCircuitBreaker { .. }
+    ));
+    assert!(matches!(
+        broken_ctrl.drop_goal(3_000),
+        Err(MiddlewareError::InvalidLifecycleTransition { .. })
+    ));
+    assert!(
+        broken_tool
+            .execute(
+                make_invocation("goal", serde_json::json!({ "op": "drop" })),
+                make_tool_ctx(2),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        broken_ctrl.current_goal().unwrap().status,
+        GoalStatus::CircuitBroken
+    );
+
+    // Wall-clock accounting stops while BudgetLimited and never charges idle operator review
+    // time when set_budget_config reactivates the goal.
+    let budget_ctrl = GoalController::new(GoalBudgetConfig {
+        max_tokens: Some(1_000),
+        max_wall_clock_ms: Some(10_000),
+        ..GoalBudgetConfig::default()
+    })
+    .unwrap();
+    budget_ctrl
+        .create_goal(
+            SessionId::initial(),
+            BranchId::initial(),
+            "Budgeted work",
+            vec![],
+            1_000,
+        )
+        .unwrap();
+
+    // Run 3 seconds of active work and exhaust token budget -> BudgetLimited with 3_000 ms used.
+    let breach_report = budget_ctrl.record_usage(
+        GoalUsageDelta {
+            input_tokens: 1_000,
+            ..GoalUsageDelta::default()
+        },
+        4_000,
+    );
+    assert!(matches!(
+        breach_report.budget_breach,
+        Some(GoalBudgetBreach::TokenBudgetExceeded { .. })
+    ));
+    assert_eq!(
+        budget_ctrl.current_goal().unwrap().status,
+        GoalStatus::BudgetLimited
+    );
+    assert_eq!(budget_ctrl.current_goal().unwrap().elapsed_ms, 3_000);
+
+    // Operator takes 60 seconds reviewing; repeated checks and unraised resume must NOT accrue
+    // wall-clock elapsed_ms while BudgetLimited.
+    assert!(matches!(
+        budget_ctrl.check_before_turn(64_000),
+        GoalContinuationDecision::StopBudgetExceeded { .. }
+    ));
+    let _ = budget_ctrl.record_usage(GoalUsageDelta::default(), 70_000);
+    let still_limited = budget_ctrl.resume_goal(80_000).unwrap();
+    assert_eq!(still_limited.status, GoalStatus::BudgetLimited);
+    assert_eq!(budget_ctrl.current_goal().unwrap().elapsed_ms, 3_000);
+
+    // Operator raises max_tokens via set_budget_config -> reactivates Active without charging
+    // the 96 seconds of idle review time against --max-time.
+    budget_ctrl
+        .set_budget_config(GoalBudgetConfig {
+            max_tokens: Some(5_000),
+            max_wall_clock_ms: Some(10_000),
+            ..GoalBudgetConfig::default()
+        })
+        .unwrap();
+    assert_eq!(
+        budget_ctrl.current_goal().unwrap().status,
+        GoalStatus::Active
+    );
+    assert!(matches!(
+        budget_ctrl.check_before_turn(100_000),
+        GoalContinuationDecision::Continue { .. }
+    ));
+    assert_eq!(budget_ctrl.current_goal().unwrap().elapsed_ms, 3_000);
+
+    // Subsequent active work accrues only real execution time (2_000 ms -> total 5_000 ms).
+    let active_turn = vec![tool_call_message(
+        1,
+        1,
+        "read_file",
+        serde_json::json!({ "path": "src/lib.rs" }),
+    )];
+    assert!(matches!(
+        budget_ctrl.evaluate_turn_end(&active_turn, GoalUsageDelta::default(), 102_000),
+        GoalContinuationDecision::Continue { .. }
+    ));
+    assert_eq!(budget_ctrl.current_goal().unwrap().elapsed_ms, 5_000);
+
+    // Exhausting the remaining 5_000 ms of real active time triggers WallClockExceeded on schedule,
+    // and raising max_wall_clock_ms after further idle time grants the full new budget.
+    assert!(matches!(
+        budget_ctrl.check_before_turn(107_000),
+        GoalContinuationDecision::StopBudgetExceeded {
+            breach: GoalBudgetBreach::WallClockExceeded {
+                elapsed_ms: 10_000,
+                limit_ms: 10_000,
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        budget_ctrl.check_before_turn(200_000),
+        GoalContinuationDecision::StopBudgetExceeded { .. }
+    ));
+    assert_eq!(budget_ctrl.current_goal().unwrap().elapsed_ms, 10_000);
+
+    budget_ctrl
+        .set_budget_config(GoalBudgetConfig {
+            max_tokens: Some(5_000),
+            max_wall_clock_ms: Some(15_000),
+            ..GoalBudgetConfig::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        budget_ctrl.check_before_turn(250_000),
+        GoalContinuationDecision::Continue { .. }
+    ));
+    assert_eq!(budget_ctrl.current_goal().unwrap().elapsed_ms, 10_000);
 }

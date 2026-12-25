@@ -116,6 +116,7 @@ impl GoalController {
                 && check_budget_breach(goal, &inner.budget).is_none()
             {
                 goal.status = GoalStatus::Active;
+                inner.last_wall_accounted_ms = None;
             }
         }
         Ok(())
@@ -601,8 +602,9 @@ impl GoalController {
             GoalStatus::Active
         };
         goal.updated_at_unix_ms = now_unix_ms;
+        let is_active = goal.status == GoalStatus::Active;
         let cloned = goal.clone();
-        guard.last_wall_accounted_ms = Some(now_unix_ms);
+        guard.last_wall_accounted_ms = is_active.then_some(now_unix_ms);
         Ok((cloned, budget))
     }
 
@@ -638,6 +640,15 @@ impl GoalController {
             .into());
         };
         verify_goal_scope(goal, expected_scope, "drop_goal")?;
+        if goal.status.is_terminal() {
+            return Err(MiddlewareError::InvalidLifecycleTransition {
+                component: "goal",
+                from: goal.status.as_str().to_owned(),
+                action: "drop_goal".to_owned(),
+                reason: "cannot drop terminal goal".to_owned(),
+            }
+            .into());
+        }
         flush_wall_clock_locked(&mut guard, now_unix_ms);
         let Some(goal) = guard.goal.as_mut() else {
             return Err(MiddlewareError::InvalidLifecycleTransition {
@@ -723,8 +734,10 @@ impl GoalController {
             goal.status = GoalStatus::BudgetLimited;
             goal.updated_at_unix_ms = now_unix_ms;
             let steering_prompt = render_budget_limit_prompt(goal, &breach);
+            let cloned = goal.clone();
+            guard.last_wall_accounted_ms = None;
             return GoalContinuationDecision::StopBudgetExceeded {
-                goal: goal.clone(),
+                goal: cloned,
                 breach,
                 steering_prompt,
             };
@@ -817,8 +830,10 @@ impl GoalController {
             goal.status = GoalStatus::BudgetLimited;
             goal.updated_at_unix_ms = now_unix_ms;
             let steering_prompt = render_budget_limit_prompt(goal, &breach);
+            let cloned = goal.clone();
+            guard.last_wall_accounted_ms = None;
             return GoalContinuationDecision::StopBudgetExceeded {
-                goal: goal.clone(),
+                goal: cloned,
                 breach,
                 steering_prompt,
             };
@@ -835,11 +850,13 @@ impl GoalController {
         );
 
         let current_milestone_count = goal.milestones.len();
+        let mut clear_wall_anchor = false;
         let decision = match verdict {
             GoalProgressVerdict::GoalSatisfied { summary } => {
                 goal.status = GoalStatus::Completed;
                 goal.completion_summary = Some(summary.clone());
                 goal.updated_at_unix_ms = now_unix_ms;
+                clear_wall_anchor = true;
                 GoalContinuationDecision::StopCompleted {
                     goal: goal.clone(),
                     summary,
@@ -851,6 +868,7 @@ impl GoalController {
                 goal.updated_at_unix_ms = now_unix_ms;
                 if let Some(breach) = check_budget_breach(goal, &budget) {
                     goal.status = GoalStatus::BudgetLimited;
+                    clear_wall_anchor = true;
                     let steering_prompt = render_budget_limit_prompt(goal, &breach);
                     GoalContinuationDecision::StopBudgetExceeded {
                         goal: goal.clone(),
@@ -872,6 +890,7 @@ impl GoalController {
                 goal.updated_at_unix_ms = now_unix_ms;
                 if goal.consecutive_no_progress_turns >= budget.max_consecutive_no_progress_turns {
                     goal.status = GoalStatus::CircuitBroken;
+                    clear_wall_anchor = true;
                     GoalContinuationDecision::StopNoProgressCircuitBreaker {
                         consecutive_stalls: goal.consecutive_no_progress_turns,
                         goal: goal.clone(),
@@ -879,6 +898,7 @@ impl GoalController {
                     }
                 } else if let Some(breach) = check_budget_breach(goal, &budget) {
                     goal.status = GoalStatus::BudgetLimited;
+                    clear_wall_anchor = true;
                     let steering_prompt = render_budget_limit_prompt(goal, &breach);
                     GoalContinuationDecision::StopBudgetExceeded {
                         goal: goal.clone(),
@@ -895,6 +915,9 @@ impl GoalController {
             }
         };
 
+        if clear_wall_anchor {
+            guard.last_wall_accounted_ms = None;
+        }
         guard.last_activity_digest = Some(current_digest);
         guard.milestones_at_last_turn_end = current_milestone_count;
         decision

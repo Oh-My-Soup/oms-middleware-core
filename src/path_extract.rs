@@ -218,19 +218,25 @@ fn collect_patch_header_paths(
     out: &mut BTreeSet<String>,
     state: &mut ExtractState,
 ) {
-    const PREFIXES: &[&str] = &[
+    const APPLY_PATCH_PREFIXES: &[&str] = &[
         "*** Update File:",
         "*** Add File:",
         "*** Delete File:",
         "*** Move to:",
     ];
+    const RENAME_COPY_PREFIXES: &[&str] = &["rename from ", "rename to ", "copy from ", "copy to "];
+
     for line in patch_text.split(['\n', '\r']) {
         if state.truncated {
             break;
         }
         let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
         let mut matched_apply_patch = false;
-        for prefix in PREFIXES {
+        for prefix in APPLY_PATCH_PREFIXES {
             if let Some(rest) = trimmed.strip_prefix(prefix) {
                 push_candidate(rest, out, state, true);
                 matched_apply_patch = true;
@@ -240,27 +246,209 @@ fn collect_patch_header_paths(
         if matched_apply_patch {
             continue;
         }
+
+        if let Some(rest) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("---\t"))
+        {
+            push_unified_diff_header(rest, "a", out, state);
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("+++\t"))
+        {
+            push_unified_diff_header(rest, "b", out, state);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            push_git_diff_header(rest, out, state);
+            continue;
+        }
+        let mut matched_rename_copy = false;
+        for prefix in RENAME_COPY_PREFIXES {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                push_unified_diff_header(rest, "", out, state);
+                matched_rename_copy = true;
+                break;
+            }
+        }
+        if matched_rename_copy {
+            continue;
+        }
+
         if let Some(inside) = trimmed
             .strip_prefix('[')
             .and_then(|rest| rest.strip_suffix(']'))
         {
             if !inside.contains('[') && !inside.contains(']') {
                 if let Some((path_part, tag)) = inside.rsplit_once('#') {
-                    if !tag.is_empty()
-                        && tag
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-                    {
-                        let unquoted = path_part
-                            .strip_prefix('"')
-                            .and_then(|rest| rest.strip_suffix('"'))
-                            .unwrap_or(path_part);
-                        push_candidate(unquoted, out, state, false);
+                    if is_valid_hashline_tag(tag) {
+                        if path_part.starts_with('"') == path_part.ends_with('"') {
+                            let unquoted = path_part
+                                .strip_prefix('"')
+                                .and_then(|rest| rest.strip_suffix('"'))
+                                .unwrap_or(path_part);
+                            push_candidate(unquoted, out, state, true);
+                        } else {
+                            state.has_invalid_path = true;
+                        }
+                    } else if line.starts_with('[') {
+                        state.has_invalid_path = true;
                     }
                 }
+            } else if line.starts_with('[') && inside.contains('#') {
+                state.has_invalid_path = true;
+            }
+        } else if line.starts_with('[') && trimmed.contains('#') {
+            state.has_invalid_path = true;
+        }
+    }
+}
+
+fn is_valid_hashline_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn push_unified_diff_header(
+    raw_after_marker: &str,
+    expected_side_prefix: &str,
+    out: &mut BTreeSet<String>,
+    state: &mut ExtractState,
+) {
+    let before_tab = raw_after_marker
+        .split('\t')
+        .next()
+        .unwrap_or(raw_after_marker);
+    let trimmed = before_tab.trim();
+    if trimmed.is_empty() {
+        state.has_invalid_path = true;
+        return;
+    }
+
+    if let Some(after_open) = trimmed.strip_prefix('"') {
+        let Some(inner) = after_open.strip_suffix('"') else {
+            state.has_invalid_path = true;
+            return;
+        };
+        if inner.is_empty() || inner.contains('\\') {
+            state.has_invalid_path = true;
+            return;
+        }
+        if inner == "/dev/null" {
+            return;
+        }
+        let candidate = strip_diff_side_prefix(inner, expected_side_prefix);
+        push_candidate(candidate, out, state, true);
+        return;
+    }
+
+    let without_ts = strip_space_separated_diff_timestamp(trimmed);
+    if without_ts == "/dev/null" {
+        return;
+    }
+    let candidate = strip_diff_side_prefix(without_ts, expected_side_prefix);
+    push_candidate(candidate, out, state, true);
+}
+
+fn push_git_diff_header(raw_rest: &str, out: &mut BTreeSet<String>, state: &mut ExtractState) {
+    let trimmed = raw_rest.trim();
+    if trimmed.is_empty() {
+        state.has_invalid_path = true;
+        return;
+    }
+
+    if trimmed.contains('"') {
+        if let Some((left, right)) = parse_two_git_quoted_paths(trimmed) {
+            push_candidate(strip_diff_side_prefix(left, "a"), out, state, true);
+            push_candidate(strip_diff_side_prefix(right, "b"), out, state, true);
+        } else {
+            state.has_invalid_path = true;
+        }
+        return;
+    }
+
+    let mut split_iter = trimmed.match_indices(" b/");
+    if let Some((split_pos, _)) = split_iter.next() {
+        if split_iter.next().is_none() {
+            let left = trimmed.get(..split_pos).unwrap_or("");
+            let right = trimmed.get(split_pos.saturating_add(1)..).unwrap_or("");
+            if left.starts_with("a/") {
+                push_candidate(strip_diff_side_prefix(left, "a"), out, state, true);
+                push_candidate(strip_diff_side_prefix(right, "b"), out, state, true);
+                return;
             }
         }
     }
+
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if let [left, right] = parts.as_slice() {
+        push_candidate(strip_diff_side_prefix(left, "a"), out, state, true);
+        push_candidate(strip_diff_side_prefix(right, "b"), out, state, true);
+    } else {
+        state.has_invalid_path = true;
+    }
+}
+
+fn parse_two_git_quoted_paths(raw: &str) -> Option<(&str, &str)> {
+    let (left, rest) = take_git_diff_token(raw)?;
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    let (right, trailing) = take_git_diff_token(rest)?;
+    if !trailing.trim().is_empty() {
+        return None;
+    }
+    Some((left, right))
+}
+
+fn take_git_diff_token(raw: &str) -> Option<(&str, &str)> {
+    if let Some(after_open) = raw.strip_prefix('"') {
+        let close_pos = after_open.find('"')?;
+        let inner = after_open.get(..close_pos)?;
+        if inner.is_empty() || inner.contains('\\') {
+            return None;
+        }
+        let rest = after_open.get(close_pos.saturating_add(1)..)?;
+        return Some((inner, rest));
+    }
+    let split_pos = raw.find(char::is_whitespace).unwrap_or(raw.len());
+    let token = raw.get(..split_pos)?;
+    if token.is_empty() || token.contains('"') {
+        return None;
+    }
+    let rest = raw.get(split_pos..).unwrap_or("");
+    Some((token, rest))
+}
+
+fn strip_diff_side_prefix<'a>(raw: &'a str, side: &str) -> &'a str {
+    if side.is_empty() {
+        return raw;
+    }
+    if let Some(rest) = raw.strip_prefix(side) {
+        if let Some(after_sep) = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')) {
+            return after_sep;
+        }
+    }
+    raw
+}
+
+fn strip_space_separated_diff_timestamp(raw: &str) -> &str {
+    if let Some((head, tail)) = raw.split_once(' ') {
+        let tail_trimmed = tail.trim_start();
+        if tail_trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+        {
+            return head;
+        }
+    }
+    raw
 }
 
 fn collect_paths_from_value(
@@ -350,9 +538,46 @@ fn collect_paths_from_value(
     }
 
     for key in PATCH_TEXT_KEYS {
-        if let Some(serde_json::Value::String(text)) = map.get(*key) {
-            if text.contains("*** ") || text.contains('[') {
-                collect_patch_header_paths(text, out, state);
+        if let Some(val) = map.get(*key) {
+            match val {
+                serde_json::Value::String(text) => {
+                    if !text.trim().is_empty() {
+                        collect_patch_header_paths(text, out, state);
+                    }
+                }
+                serde_json::Value::Null => {}
+                serde_json::Value::Object(nested_map) => {
+                    let before_inspected = state.inspected;
+                    collect_paths_from_value(val, out, state, depth.saturating_add(1));
+                    if !nested_map.is_empty() && state.inspected == before_inspected {
+                        state.has_invalid_path = true;
+                    }
+                }
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        if state.truncated {
+                            return;
+                        }
+                        match item {
+                            serde_json::Value::String(text) => {
+                                let before_inspected = state.inspected;
+                                collect_patch_header_paths(text, out, state);
+                                if !text.trim().is_empty() && state.inspected == before_inspected {
+                                    state.has_invalid_path = true;
+                                }
+                            }
+                            serde_json::Value::Object(nested_map) => {
+                                let before_inspected = state.inspected;
+                                collect_paths_from_value(item, out, state, depth.saturating_add(1));
+                                if !nested_map.is_empty() && state.inspected == before_inspected {
+                                    state.has_invalid_path = true;
+                                }
+                            }
+                            _ => state.has_invalid_path = true,
+                        }
+                    }
+                }
+                _ => state.has_invalid_path = true,
             }
             if state.truncated {
                 return;
@@ -361,12 +586,30 @@ fn collect_paths_from_value(
     }
 
     for nested_key in ["edits", "operations", "changes"] {
-        if let Some(serde_json::Value::Array(items)) = map.get(nested_key) {
-            for item in items {
-                if state.truncated {
-                    return;
+        if let Some(val) = map.get(nested_key) {
+            match val {
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        if state.truncated {
+                            return;
+                        }
+                        match item {
+                            serde_json::Value::Object(_) => {
+                                collect_paths_from_value(item, out, state, depth.saturating_add(1));
+                            }
+                            _ => state.has_invalid_path = true,
+                        }
+                    }
                 }
-                collect_paths_from_value(item, out, state, depth.saturating_add(1));
+                serde_json::Value::Null => {}
+                serde_json::Value::Object(_) => {
+                    collect_paths_from_value(val, out, state, depth.saturating_add(1));
+                    state.has_invalid_path = true;
+                }
+                _ => state.has_invalid_path = true,
+            }
+            if state.truncated {
+                return;
             }
         }
     }

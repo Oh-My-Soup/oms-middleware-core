@@ -4,6 +4,7 @@
 
 mod diagnostics;
 mod glob;
+mod lexer;
 mod matcher;
 mod stream;
 
@@ -15,8 +16,8 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    BlobRef, BranchId, ContentDigest, ExecutionContextScope, MiddlewareProposal, ModuleIdentity,
-    PromptContribution, PromptRegion, SessionId, ToolInvocation, TrustClass,
+    BranchId, ExecutionContextScope, MiddlewareProposal, ModuleIdentity, PromptContribution,
+    PromptRegion, SessionId, ToolInvocation,
 };
 use oms_sdk::{Middleware, SdkError};
 use serde::{Deserialize, Serialize};
@@ -36,8 +37,9 @@ pub use self::{
 use self::{
     matcher::CompiledPattern,
     stream::{
-        CompiledTtsrRule, TtsrRuntimeState, collect_escaped_strings, collect_json_string_leaves,
-        enqueue_bounded_contribution, slice_utf8_bounded,
+        CompiledTtsrRule, TtsrRuntimeState, build_ttsr_prompt_contribution,
+        collect_escaped_strings, collect_json_string_leaves, enqueue_bounded_contribution,
+        slice_utf8_bounded,
     },
 };
 use crate::{error::MiddlewareError, path_extract::extract_paths_from_json_checked};
@@ -370,9 +372,18 @@ impl TtsrRuleEngine {
             Err(_) => return TtsrStreamDecision::empty(false),
         };
         let window_refs: Vec<&str> = append.scan_windows.iter().map(String::as_str).collect();
-        let mut decision = self.evaluate_stream_texts(&window_refs, ctx, append.truncated);
-        if append.unscanned_overflow {
-            self.apply_stream_truncation_fail_closed(&mut decision);
+        let (mut decision, deny_matcher_truncated) =
+            self.evaluate_stream_texts(&window_refs, ctx, append.truncated);
+        if append.unscanned_overflow || deny_matcher_truncated {
+            let reason = if deny_matcher_truncated && !append.unscanned_overflow {
+                "TTSR stream payload exceeded structural/AST scan limits while deny rules are active (fail-closed)".to_owned()
+            } else {
+                format!(
+                    "TTSR stream payload exceeded max_input_bytes ({}) while deny rules are active (fail-closed)",
+                    self.limits.max_input_bytes
+                )
+            };
+            self.apply_stream_truncation_fail_closed(&mut decision, reason);
         }
         decision
     }
@@ -391,14 +402,27 @@ impl TtsrRuleEngine {
             ),
             Err(_) => return TtsrStreamDecision::empty(false),
         };
-        let mut decision = self.evaluate_stream_texts(&[buffered_text.as_str()], ctx, truncated);
-        if truncated {
-            self.apply_stream_truncation_fail_closed(&mut decision);
+        let (mut decision, deny_matcher_truncated) =
+            self.evaluate_stream_texts(&[buffered_text.as_str()], ctx, truncated);
+        if truncated || deny_matcher_truncated {
+            let reason = if deny_matcher_truncated && !truncated {
+                "TTSR stream snapshot exceeded structural/AST scan limits while deny rules are active (fail-closed)".to_owned()
+            } else {
+                format!(
+                    "TTSR stream payload exceeded max_input_bytes ({}) while deny rules are active (fail-closed)",
+                    self.limits.max_input_bytes
+                )
+            };
+            self.apply_stream_truncation_fail_closed(&mut decision, reason);
         }
         decision
     }
 
-    fn apply_stream_truncation_fail_closed(&self, decision: &mut TtsrStreamDecision) {
+    pub(super) fn apply_stream_truncation_fail_closed(
+        &self,
+        decision: &mut TtsrStreamDecision,
+        reason: String,
+    ) {
         if !self.limits.fail_closed_on_truncation || !self.has_deny_rules() {
             return;
         }
@@ -410,131 +434,10 @@ impl TtsrRuleEngine {
             decision.should_abort_and_rewind = true;
             decision.interrupt_mode = Some(InterruptMode::AbortAndRewind);
             decision.proposals.push(MiddlewareProposal::DenyEffect {
-                reason: format!(
-                    "TTSR stream payload exceeded max_input_bytes ({}) while deny rules are active (fail-closed)",
-                    self.limits.max_input_bytes
-                ),
+                reason,
                 hard_denial: true,
             });
         }
-    }
-
-    /// Evaluate registered [`TtsrPatternKind::Judge`] rules against a completed output using
-    /// the configured pluggable [`TtsrRuleJudge`].
-    pub async fn evaluate_judged_output(
-        &self,
-        content: &str,
-        ctx: &TtsrStreamContext,
-    ) -> Result<TtsrStreamDecision, MiddlewareError> {
-        let Some(judge) = self.judge.as_ref() else {
-            return Ok(TtsrStreamDecision::empty(false));
-        };
-
-        let (bounded_content, truncated) = slice_utf8_bounded(
-            content,
-            self.limits.max_input_bytes.min(MAX_JUDGE_CONTENT_BYTES),
-        );
-
-        let mut decision = TtsrStreamDecision::empty(truncated);
-
-        // Pass 1: Evaluate ALL `DenyEffect` judge rules first, never gated by `RepeatMode`
-        // or `max_matches_per_eval`.
-        for compiled in &self.rules {
-            if !compiled.spec.enabled
-                || !compiled.is_deny()
-                || !compiled.has_judge_pattern()
-                || !compiled.matches_source(ctx.source)
-                || !compiled.matches_tool_filter(ctx.tool_id.as_deref())
-                || !compiled.matches_path_globs(&ctx.file_paths)
-            {
-                continue;
-            }
-            self.evaluate_single_judge_rule(
-                judge.as_ref(),
-                compiled,
-                bounded_content,
-                ctx,
-                &mut decision,
-            )
-            .await?;
-        }
-
-        // Pass 2: Evaluate non-deny judge rules bounded by `max_matches_per_eval` and `RepeatMode`.
-        let mut matches_collected = 0usize;
-        for compiled in &self.rules {
-            if matches_collected >= self.limits.max_matches_per_eval {
-                break;
-            }
-            if !compiled.spec.enabled
-                || compiled.is_deny()
-                || !compiled.has_judge_pattern()
-                || !compiled.matches_source(ctx.source)
-                || !compiled.matches_tool_filter(ctx.tool_id.as_deref())
-                || !compiled.matches_path_globs(&ctx.file_paths)
-            {
-                continue;
-            }
-            if !self.is_rule_eligible(compiled) {
-                continue;
-            }
-            if self
-                .evaluate_single_judge_rule(
-                    judge.as_ref(),
-                    compiled,
-                    bounded_content,
-                    ctx,
-                    &mut decision,
-                )
-                .await?
-            {
-                matches_collected = matches_collected.saturating_add(1);
-            }
-        }
-
-        self.enqueue_decision_contributions(&decision.prompt_contributions);
-        Ok(decision)
-    }
-
-    async fn evaluate_single_judge_rule(
-        &self,
-        judge: &dyn TtsrRuleJudge,
-        compiled: &CompiledTtsrRule,
-        bounded_content: &str,
-        ctx: &TtsrStreamContext,
-        decision: &mut TtsrStreamDecision,
-    ) -> Result<bool, MiddlewareError> {
-        for pattern in &compiled.patterns {
-            let CompiledPattern::Judge(judge_pat) = pattern else {
-                continue;
-            };
-            if let Some(prefilter) = &judge_pat.prefilter {
-                if !prefilter.is_match(bounded_content) {
-                    continue;
-                }
-            }
-            let request = TtsrJudgeRequest {
-                rule_id: compiled.spec.rule_id.clone(),
-                question: judge_pat.question.clone(),
-                content_excerpt: bounded_content.to_owned(),
-                source: ctx.source,
-                tool_id: ctx.tool_id.clone(),
-                file_paths: ctx.file_paths.clone(),
-            };
-            let verdict = judge.judge_rule(&request).await.map_err(|err| {
-                MiddlewareError::JudgeEvaluationFailed {
-                    rule_id: compiled.spec.rule_id.clone(),
-                    reason: err.to_string(),
-                }
-            })?;
-            if verdict.violated && verdict.confidence_bps >= judge_pat.threshold_bps {
-                let excerpt = verdict
-                    .rationale
-                    .unwrap_or_else(|| format!("judge confidence {} bps", verdict.confidence_bps));
-                self.record_and_apply_rule_match(compiled, ctx, Some(excerpt), decision);
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Evaluate arbitrary text against all synchronous rules with bounded scan length and match count.
@@ -604,7 +507,8 @@ impl TtsrRuleEngine {
             scope: scope.clone(),
             is_final: true,
         };
-        let decision = self.evaluate_stream_texts_internal(&bounded, &ctx, input_truncated, false);
+        let (decision, _) =
+            self.evaluate_stream_texts_internal(&bounded, &ctx, input_truncated, false);
         TtsrEvaluation {
             matched_rule_ids: decision.matched_rule_ids,
             proposals: decision.proposals,
@@ -618,10 +522,11 @@ impl TtsrRuleEngine {
         texts: &[&str],
         ctx: &TtsrStreamContext,
         buffer_truncated: bool,
-    ) -> TtsrStreamDecision {
-        let decision = self.evaluate_stream_texts_internal(texts, ctx, buffer_truncated, true);
+    ) -> (TtsrStreamDecision, bool) {
+        let (decision, deny_matcher_truncated) =
+            self.evaluate_stream_texts_internal(texts, ctx, buffer_truncated, true);
         self.enqueue_decision_contributions(&decision.prompt_contributions);
-        decision
+        (decision, deny_matcher_truncated)
     }
 
     fn evaluate_stream_texts_internal(
@@ -630,8 +535,9 @@ impl TtsrRuleEngine {
         ctx: &TtsrStreamContext,
         buffer_truncated: bool,
         commit_side_effects: bool,
-    ) -> TtsrStreamDecision {
+    ) -> (TtsrStreamDecision, bool) {
         let mut decision = TtsrStreamDecision::empty(buffer_truncated);
+        let mut deny_matcher_truncated = false;
 
         // Pass 1: Evaluate ALL `DenyEffect` rules first so non-deny matches or RepeatMode can
         // NEVER mask or suppress a security deny rule.
@@ -644,7 +550,12 @@ impl TtsrRuleEngine {
             {
                 continue;
             }
-            let Some(excerpt) = compiled.match_sync_texts(bounded_texts, &ctx.file_paths) else {
+            let outcome = compiled.match_sync_texts(bounded_texts, &ctx.file_paths);
+            if outcome.truncated {
+                decision.buffer_truncated = true;
+                deny_matcher_truncated = true;
+            }
+            let Some(excerpt) = outcome.excerpt else {
                 continue;
             };
             if commit_side_effects {
@@ -672,7 +583,11 @@ impl TtsrRuleEngine {
             if !self.is_rule_eligible(compiled) {
                 continue;
             }
-            let Some(excerpt) = compiled.match_sync_texts(bounded_texts, &ctx.file_paths) else {
+            let outcome = compiled.match_sync_texts(bounded_texts, &ctx.file_paths);
+            if outcome.truncated {
+                decision.buffer_truncated = true;
+            }
+            let Some(excerpt) = outcome.excerpt else {
                 continue;
             };
             non_deny_matches = non_deny_matches.saturating_add(1);
@@ -683,7 +598,7 @@ impl TtsrRuleEngine {
             }
         }
 
-        decision
+        (decision, deny_matcher_truncated)
     }
 
     fn is_rule_eligible(&self, compiled: &CompiledTtsrRule) -> bool {
@@ -779,26 +694,16 @@ impl TtsrRuleEngine {
                 placement,
                 content,
                 provenance,
-            } => {
-                let digest = ContentDigest::sha256_of(content.as_bytes());
-                let digest_prefix = digest.as_hex().get(..16).unwrap_or(digest.as_hex());
-                #[expect(
-                    clippy::expect_used,
-                    reason = "the fallback is a non-empty literal well under the identifier length limit"
-                )]
-                let blob = BlobRef::new(format!("blob:ttsr:{rule_id}:{digest_prefix}"))
-                    .unwrap_or_else(|_| BlobRef::new("blob:ttsr:contribution").expect("valid"));
-                let contribution = PromptContribution {
-                    module_identity: self.module_identity.clone(),
-                    contribution_id: format!("ttsr-{rule_id}"),
-                    placement: *placement,
-                    trust_class: TrustClass::TrustedStatic,
-                    priority: compiled.spec.priority,
-                    scope: ctx.scope.clone(),
-                    content_ref: blob,
-                    estimated_cost: (content.len() as u64).div_ceil(4).saturating_add(4),
-                    provenance: provenance.clone(),
-                };
+            } if mode != InterruptMode::Warn => {
+                let contribution = build_ttsr_prompt_contribution(
+                    &self.module_identity,
+                    &rule_id,
+                    compiled.spec.priority,
+                    &ctx.scope,
+                    *placement,
+                    content,
+                    provenance,
+                );
                 decision
                     .proposals
                     .push(MiddlewareProposal::ContributePrompt(contribution.clone()));
@@ -807,13 +712,17 @@ impl TtsrRuleEngine {
             TtsrAction::RewriteToolArguments {
                 new_arguments_json,
                 reason,
-            } => {
+            } if mode != InterruptMode::Warn => {
                 decision
                     .proposals
                     .push(MiddlewareProposal::RewriteToolArguments {
                         new_arguments_json: new_arguments_json.clone(),
                         reason: reason.clone(),
                     });
+            }
+            TtsrAction::ContributePrompt { .. } | TtsrAction::RewriteToolArguments { .. } => {
+                // `InterruptMode::Warn` is strictly warn-only: never inject prompts or rewrite
+                // tool arguments.
             }
         }
     }
@@ -868,7 +777,8 @@ impl Middleware for TtsrRuleEngine {
             scope,
             is_final: true,
         };
-        let decision = self.evaluate_stream_texts(&bounded, &ctx, input_truncated);
+        let (decision, deny_matcher_truncated) =
+            self.evaluate_stream_texts(&bounded, &ctx, input_truncated);
 
         // Security precedence 1: any explicit DenyEffect takes precedence over everything.
         if let Some(deny) = decision
@@ -879,17 +789,21 @@ impl Middleware for TtsrRuleEngine {
             return Ok(deny.clone());
         }
 
-        // Security precedence 2: fail closed when tool arguments exceed `max_input_bytes`
-        // while deny rules are active, preventing padding-past-64KiB evasion.
+        // Security precedence 2: fail closed when tool arguments exceed byte, leaf, or
+        // structural/AST scan limits while deny rules are active, preventing padding evasion.
         if self.limits.fail_closed_on_truncation
-            && decision.buffer_truncated
-            && self.has_deny_rules()
+            && (deny_matcher_truncated || (input_truncated && self.has_deny_rules()))
         {
-            return Ok(MiddlewareProposal::DenyEffect {
-                reason: format!(
+            let reason = if deny_matcher_truncated && !input_truncated {
+                "TTSR tool argument payload exceeded structural/AST scan limits while deny rules are active (fail-closed)".to_owned()
+            } else {
+                format!(
                     "TTSR tool argument payload exceeded max_input_bytes ({}) while deny rules are active (fail-closed)",
                     self.limits.max_input_bytes
-                ),
+                )
+            };
+            return Ok(MiddlewareProposal::DenyEffect {
+                reason,
                 hard_denial: true,
             });
         }
@@ -906,6 +820,11 @@ impl Middleware for TtsrRuleEngine {
             });
         }
 
+        // Warn-only matches must never alter tool authorization or rewrite arguments.
+        if decision.interrupt_mode == Some(InterruptMode::Warn) {
+            return Ok(MiddlewareProposal::AllowUnchanged);
+        }
+
         // Precedence 4: Rewrites take precedence over queued contributions (which wait in the
         // queue for `contribute_prompt`).
         let is_rewrite = |proposal: &MiddlewareProposal| {
@@ -913,11 +832,6 @@ impl Middleware for TtsrRuleEngine {
         };
         if let Some(rewrite) = decision.proposals.iter().find(|prop| is_rewrite(prop)) {
             return Ok(rewrite.clone());
-        }
-
-        // Warn-only matches must not alter tool authorization.
-        if decision.interrupt_mode == Some(InterruptMode::Warn) {
-            return Ok(MiddlewareProposal::AllowUnchanged);
         }
 
         Ok(decision
