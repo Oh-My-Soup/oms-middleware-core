@@ -152,9 +152,10 @@ impl HandoffCompaction {
     pub fn handoff_prompt_for_mode(mode: CompactionMode, focus: Option<&str>) -> String {
         let base = match mode {
             CompactionMode::LocalHandoff => DEFAULT_LOCAL_HANDOFF_PROMPT,
-            CompactionMode::Handoff | CompactionMode::Soft | CompactionMode::Shake => {
-                DEFAULT_HANDOFF_PROMPT
-            }
+            CompactionMode::Handoff
+            | CompactionMode::Soft
+            | CompactionMode::Shake
+            | CompactionMode::Remote => DEFAULT_HANDOFF_PROMPT,
         };
         let Some(trimmed_focus) = focus.map(str::trim).filter(|text| !text.is_empty()) else {
             return base.to_owned();

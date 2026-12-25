@@ -1953,7 +1953,8 @@ fn handoff_compaction_bridge_supports_handoff_and_local_handoff_modes_and_hook_e
         priority: 40,
     };
 
-    // Wrong mode rejected fail-closed.
+    // Wrong mode rejected fail-closed (including `CompactionMode::Remote`).
+    assert!(!HandoffCompaction::supports_mode(CompactionMode::Remote));
     assert!(matches!(
         handoff.build_side_request_for_mode(
             &HandoffPlanRequest {
@@ -2104,6 +2105,7 @@ fn shake_compaction_bridge_compacts_when_triggered_and_exports_hook_input() {
         CompactionMode::LocalHandoff
     ));
     assert!(!ShakeCompaction::supports_mode(CompactionMode::Soft));
+    assert!(!ShakeCompaction::supports_mode(CompactionMode::Remote));
 
     let shaker = ShakeCompaction::default();
     let messages = vec![
