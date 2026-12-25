@@ -410,17 +410,21 @@ impl Middleware for TtsrRuleEngine {
 
     async fn contribute_prompt(
         &self,
-        _session_id: SessionId,
-        _branch_id: BranchId,
-        scope: &ExecutionContextScope,
+        session_id: SessionId,
+        branch_id: BranchId,
+        _scope: &ExecutionContextScope,
     ) -> Result<Vec<PromptContribution>, SdkError> {
+        let session_scope = ExecutionContextScope::Session {
+            session_id,
+            branch_id,
+        };
         let mut guard = self
             .queued_contributions
             .write()
             .map_err(|_| SdkError::Internal("TTSR contribution lock poisoned".into()))?;
         let mut matching = Vec::new();
         guard.retain(|contrib| {
-            if &contrib.scope == scope {
+            if contrib.scope == session_scope {
                 matching.push(contrib.clone());
                 false
             } else {

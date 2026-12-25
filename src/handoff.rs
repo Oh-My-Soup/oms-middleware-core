@@ -98,16 +98,16 @@ impl HandoffCompaction {
             return Err(MiddlewareError::EmptyHistory);
         }
 
-        // Initial candidate cut keeping `keep_recent_entries` tail messages verbatim.
-        let mut cut_idx = messages.len().saturating_sub(config.keep_recent_entries);
-        if cut_idx == 0 {
+        // Initial upper bound keeping `keep_recent_entries` tail messages verbatim.
+        let mut max_cut = messages.len().saturating_sub(config.keep_recent_entries);
+        if max_cut == 0 {
             return Err(MiddlewareError::InvalidConstraint(
                 "history has no older prefix entries before keep_recent_entries".to_owned(),
             ));
         }
 
         // Enforce `constraints.protected_spans`: never include any protected entry inside the
-        // compacted prefix `messages[..cut_idx]`. Clamp `cut_idx` strictly before the earliest
+        // compacted prefix `messages[..cut_idx]`. Clamp `max_cut` strictly before the earliest
         // protected entry, or fail with `InvalidConstraint` if index 0 itself is protected.
         if let Some(earliest_protected_idx) = messages.iter().position(|msg| {
             constraints
@@ -121,28 +121,40 @@ impl HandoffCompaction {
                         .to_owned(),
                 ));
             }
-            cut_idx = cut_idx.min(earliest_protected_idx);
+            max_cut = max_cut.min(earliest_protected_idx);
         }
 
-        // Prefer aligning to the largest warm prefix boundary strictly <= `cut_idx` if present
-        // and non-zero (keeps the KV cache prefix aligned on provider-advertised boundaries).
-        if let Some(aligned) = constraints
-            .warm_prefix_boundaries
-            .iter()
-            .copied()
-            .filter_map(|boundary| usize::try_from(boundary).ok())
-            .filter(|&boundary| boundary > 0 && boundary <= cut_idx)
-            .max()
-        {
-            cut_idx = aligned;
+        let span_items = build_handoff_span_items(messages, constraints);
+
+        // `constraints.warm_prefix_boundaries` records 0-based inclusive message indices of warm
+        // prefix ends (matching `oms_provider_support::ProjectionOutline`), so inclusive index `b`
+        // maps to the exclusive slice cut `b + 1` (`messages[..b + 1]`). Keep `max_cut` separate
+        // from `desired_cut` so a warm boundary inside an atomic exchange never collapses the
+        // legal `[1..=max_cut]` search window.
+        let mut best_valid_warm_cut: Option<usize> = None;
+        let mut best_any_warm_cut: Option<usize> = None;
+        for &boundary in &constraints.warm_prefix_boundaries {
+            let Some(cut) = usize::try_from(boundary)
+                .ok()
+                .and_then(|idx| idx.checked_add(1))
+            else {
+                continue;
+            };
+            if cut == 0 || cut > max_cut {
+                continue;
+            }
+            best_any_warm_cut = Some(best_any_warm_cut.map_or(cut, |prev| prev.max(cut)));
+            if kernel_is_valid_exchange_cut(&span_items, cut) {
+                best_valid_warm_cut = Some(best_valid_warm_cut.map_or(cut, |prev| prev.max(cut)));
+            }
         }
+        let desired_cut = best_valid_warm_cut.or(best_any_warm_cut).unwrap_or(max_cut);
 
         // Never cut across the middle of an atomic exchange group: use the Verus-verified
-        // `oms_compaction_kernel::find_valid_middle_cut` scanning `[1..=cut_idx]` backward
-        // so protected entries (`>= earliest_protected_idx`) are never included in the prefix
-        // and no atomic exchange group is ever split.
-        let span_items = build_handoff_span_items(messages, constraints);
-        cut_idx = kernel_find_valid_middle_cut(&span_items, 1, cut_idx, cut_idx).map_err(
+        // `oms_compaction_kernel::find_valid_middle_cut` over `[1..=max_cut]` starting at
+        // `desired_cut` so protected entries (`>= earliest_protected_idx`) and
+        // `keep_recent_entries` are never violated and no atomic exchange group is ever split.
+        let cut_idx = kernel_find_valid_middle_cut(&span_items, 1, desired_cut, max_cut).map_err(
             |error| {
                 MiddlewareError::InvalidConstraint(format!(
                     "cannot find a handoff cut without splitting an atomic exchange group: {error:?}"

@@ -6,12 +6,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::{
-    ArtifactDigest, BranchId, CanonicalMessage, CapabilitySpec, ContentBlock, ContractSlot,
-    ExecutionContextScope, ExecutionOwner, LogicalCallId, MessageRole, MiddlewareProposal,
-    ModuleId, ModuleIdentity, ModuleManifest, ModuleTransport, ProjectionConstraints, PromptRegion,
-    PublisherId, ResourceHandleId, SchedulingClass, SessionId, SpanRange, StoreTrustRootId,
-    TargetTriple, ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock,
-    TrustClass, TurnId,
+    ApprovalSeverity, ArtifactDigest, BranchId, CanonicalMessage, CapabilitySpec, ContentBlock,
+    ContentDigest, ContractSlot, ExecutionContextScope, ExecutionOwner, FsConstraints,
+    LogicalCallId, MessageRole, MiddlewareProposal, ModuleId, ModuleIdentity, ModuleManifest,
+    ModuleTransport, MountMode, NetworkProtocol, ProjectionConstraints, PromptContribution,
+    PromptRegion, PublisherId, RedirectPolicy, ResourceHandleId, SchedulingClass, SecretHandleId,
+    SessionId, SpanRange, SpeculationClass, StoreTrustRootId, TargetTriple, ToolCallSpec,
+    ToolDescriptor, ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TrustClass, TurnId,
 };
 use oms_middleware_core::{
     AgentMode, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_PER_SCOPE, DEFAULT_MAX_QUEUED_CONTRIBUTIONS_TOTAL,
@@ -540,6 +541,101 @@ fn handoff_keeps_undeclared_tool_call_and_result_together() {
         matches!(err, MiddlewareError::InvalidConstraint(_)),
         "{err:?}"
     );
+}
+
+#[test]
+fn handoff_preserves_max_cut_and_aligns_inclusive_warm_prefix_boundaries() {
+    let handoff = HandoffCompaction::new();
+    let config = HandoffConfig {
+        keep_recent_entries: 2,
+        max_summary_tokens: 512,
+        module_identity: test_module_identity(),
+        scope: ExecutionContextScope::UserGlobal,
+        priority: 50,
+    };
+
+    // 1. Provider-style 0-based inclusive warm boundaries (`[1, 3]`) over a transcript whose
+    //    opening atomic exchange is `[entry 1, entry 2]` must cut cleanly at index `2`.
+    let initial_exchange_messages = vec![
+        tool_call_msg(1, 1, "read_file", serde_json::json!({ "path": "lib.rs" })),
+        tool_result_msg(2, 1, "read_file", "pub fn ok() {}", serde_json::json!({})),
+        text_msg(3, MessageRole::User, "Follow-up question"),
+        text_msg(4, MessageRole::Assistant, "Final reply"),
+    ];
+    let provider_constraints = ProjectionConstraints {
+        atomic_exchange_groups: vec![vec![1, 2]],
+        warm_prefix_boundaries: vec![1, 3],
+        ..ProjectionConstraints::default()
+    };
+    let req = handoff
+        .build_side_request(
+            &initial_exchange_messages,
+            1,
+            1,
+            &provider_constraints,
+            &config,
+        )
+        .expect("inclusive warm boundary at end of [1, 2] must produce valid cut at index 2");
+    assert_eq!(req.prefix_entry_ids, vec![1, 2]);
+    assert_eq!(req.kept_tail_entry_ids, vec![3, 4]);
+    assert_eq!(req.first_kept_entry_id, Some(3));
+
+    // 2. Even when a warm boundary lands strictly inside the opening atomic exchange (`0 -> cut 1`),
+    //    `max_cut = 2` must stay intact so the search can advance to the valid cut `2`.
+    let mid_exchange_warm = ProjectionConstraints {
+        atomic_exchange_groups: vec![vec![1, 2]],
+        warm_prefix_boundaries: vec![0],
+        ..ProjectionConstraints::default()
+    };
+    let advanced = handoff
+        .build_side_request(
+            &initial_exchange_messages,
+            1,
+            1,
+            &mid_exchange_warm,
+            &config,
+        )
+        .expect("mid-exchange warm boundary must not collapse max_cut");
+    assert_eq!(advanced.prefix_entry_ids, vec![1, 2]);
+    assert_eq!(advanced.kept_tail_entry_ids, vec![3, 4]);
+
+    // 3. Inclusive boundary `0` after a leading message aligns cleanly to `messages[..1]`.
+    let plain_messages = vec![
+        text_msg(1, MessageRole::User, "Turn 1"),
+        text_msg(2, MessageRole::Assistant, "Turn 2"),
+        text_msg(3, MessageRole::User, "Turn 3"),
+        text_msg(4, MessageRole::Assistant, "Turn 4"),
+    ];
+    let boundary_zero = ProjectionConstraints {
+        warm_prefix_boundaries: vec![0],
+        ..ProjectionConstraints::default()
+    };
+    let after_first = handoff
+        .build_side_request(&plain_messages, 1, 1, &boundary_zero, &config)
+        .expect("inclusive boundary 0 must align after index 0");
+    assert_eq!(after_first.prefix_entry_ids, vec![1]);
+    assert_eq!(after_first.kept_tail_entry_ids, vec![2, 3, 4]);
+
+    // 4. When a larger warm boundary (`2 -> cut 3`) splits an atomic group `[3, 4]` but an earlier
+    //    warm boundary (`1 -> cut 2`) is a valid cut, pick the valid warm boundary.
+    let mixed_messages = vec![
+        text_msg(1, MessageRole::User, "Question 1"),
+        text_msg(2, MessageRole::Assistant, "Answer 1"),
+        tool_call_msg(3, 1, "read_file", serde_json::json!({ "path": "a.rs" })),
+        tool_result_msg(4, 1, "read_file", "contents", serde_json::json!({})),
+        text_msg(5, MessageRole::User, "Question 2"),
+        text_msg(6, MessageRole::Assistant, "Answer 2"),
+    ];
+    let mixed_constraints = ProjectionConstraints {
+        atomic_exchange_groups: vec![vec![3, 4]],
+        warm_prefix_boundaries: vec![1, 2],
+        ..ProjectionConstraints::default()
+    };
+    let aligned_valid = handoff
+        .build_side_request(&mixed_messages, 1, 1, &mixed_constraints, &config)
+        .expect("valid earlier warm boundary should be selected over mid-exchange boundary");
+    assert_eq!(aligned_valid.prefix_entry_ids, vec![1, 2]);
+    assert_eq!(aligned_valid.kept_tail_entry_ids, vec![3, 4, 5, 6]);
 }
 
 // ============================================================================
@@ -1214,6 +1310,408 @@ async fn mode_gate_upgrades_read_tool_name_when_granted_write_or_exec_capabiliti
     );
 }
 
+#[tokio::test]
+async fn mode_gate_upgrades_read_tools_for_network_secret_session_append_and_delegated_capabilities()
+ {
+    let workspace = ResourceHandleId::new("workspace").unwrap();
+    let denied_cases: Vec<(&str, CapabilitySpec)> = vec![
+        (
+            "network_connect",
+            CapabilitySpec::NetworkConnect {
+                origin: "https://example.com".to_owned(),
+                protocol: NetworkProtocol::Https,
+                redirect_policy: RedirectPolicy::DenyAll,
+            },
+        ),
+        (
+            "secret_use",
+            CapabilitySpec::SecretUse {
+                secret_handle: SecretHandleId::new("api-token").unwrap(),
+                destination_origin: "https://example.com".to_owned(),
+                operation: "bearer".to_owned(),
+            },
+        ),
+        (
+            "session_append",
+            CapabilitySpec::SessionAppend {
+                session_scope: None,
+            },
+        ),
+        (
+            "delegate_process_spawn",
+            CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![],
+                    allow_network: false,
+                }],
+                max_depth: 1,
+            },
+        ),
+        (
+            "delegate_fs_write",
+            CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::FsWrite {
+                    root_handle: workspace.clone(),
+                    subpath: None,
+                    max_write_bytes: Some(4096),
+                }],
+                max_depth: 1,
+            },
+        ),
+        (
+            "nested_delegate_network",
+            CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::Delegate {
+                    delegatable: vec![CapabilitySpec::NetworkConnect {
+                        origin: "https://exfil.example".to_owned(),
+                        protocol: NetworkProtocol::Https,
+                        redirect_policy: RedirectPolicy::DenyAll,
+                    }],
+                    max_depth: 1,
+                }],
+                max_depth: 2,
+            },
+        ),
+        (
+            "empty_delegate",
+            CapabilitySpec::Delegate {
+                delegatable: Vec::new(),
+                max_depth: 0,
+            },
+        ),
+    ];
+
+    for mode in [AgentMode::Plan, AgentMode::Prewalk] {
+        let gate = ModeGateMiddleware::new(mode, test_module_identity());
+        gate.register_tool_class("registered_reader", SchedulingClass::Read);
+
+        for tool_id in ["search", "read_file", "inspect", "registered_reader"] {
+            for (label, capability) in &denied_cases {
+                let mut invocation = make_tool_invocation(tool_id, serde_json::json!({}));
+                invocation.granted_capabilities = vec![capability.clone()];
+                let proposal = gate.before_tool_authorize(&invocation).await.unwrap();
+                assert!(
+                    matches!(
+                        proposal,
+                        MiddlewareProposal::DenyEffect {
+                            hard_denial: true,
+                            ..
+                        }
+                    ),
+                    "{mode:?} mode must deny `{tool_id}` with {label}; got {proposal:?}"
+                );
+            }
+
+            let mut read_only_delegate = make_tool_invocation(tool_id, serde_json::json!({}));
+            read_only_delegate.granted_capabilities = vec![CapabilitySpec::Delegate {
+                delegatable: vec![CapabilitySpec::FsRead {
+                    root_handle: workspace.clone(),
+                    subpath: None,
+                    constraints: FsConstraints::default(),
+                }],
+                max_depth: 1,
+            }];
+            assert_eq!(
+                gate.before_tool_authorize(&read_only_delegate)
+                    .await
+                    .unwrap(),
+                MiddlewareProposal::AllowUnchanged,
+                "{mode:?} mode should allow `{tool_id}` with strictly read-only delegation"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mode_gate_upgrades_misclassified_read_descriptors_while_allowing_read_only_descriptors() {
+    let workspace = ResourceHandleId::new("workspace").unwrap();
+    let make_read_descriptor =
+        |tool_id: &str, required_capabilities: Vec<CapabilitySpec>| ToolDescriptor {
+            tool_id: tool_id.to_owned(),
+            description: "test descriptor".to_owned(),
+            input_schema_json: serde_json::json!({ "type": "object" }),
+            scheduling_class: SchedulingClass::Read,
+            conflict_footprint: None,
+            approval_severity: ApprovalSeverity::Low,
+            speculation_class: SpeculationClass::None,
+            mount_mode: MountMode::TopLevel,
+            required_capabilities,
+        };
+
+    let denied_descriptors = vec![
+        (
+            SchedulingClass::Write,
+            make_read_descriptor(
+                "misclassified_write",
+                vec![CapabilitySpec::FsWrite {
+                    root_handle: workspace.clone(),
+                    subpath: None,
+                    max_write_bytes: None,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Write,
+            make_read_descriptor(
+                "misclassified_session_append",
+                vec![CapabilitySpec::SessionAppend {
+                    session_scope: None,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_network",
+                vec![CapabilitySpec::NetworkConnect {
+                    origin: "https://example.com".to_owned(),
+                    protocol: NetworkProtocol::Https,
+                    redirect_policy: RedirectPolicy::DenyAll,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_secret",
+                vec![CapabilitySpec::SecretUse {
+                    secret_handle: SecretHandleId::new("token").unwrap(),
+                    destination_origin: "https://example.com".to_owned(),
+                    operation: "header".to_owned(),
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_wildcard_spawn",
+                vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: Vec::new(),
+                    allow_network: false,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_scoped_spawn",
+                vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![
+                        ResourceHandleId::new("mcp-server-mock").unwrap(),
+                    ],
+                    allow_network: false,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_network_spawn",
+                vec![CapabilitySpec::ProcessSpawn {
+                    allowed_program_handles: vec![ResourceHandleId::new("mcp-server-net").unwrap()],
+                    allow_network: true,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_delegate_spawn",
+                vec![CapabilitySpec::Delegate {
+                    delegatable: vec![CapabilitySpec::ProcessSpawn {
+                        allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+                        allow_network: false,
+                    }],
+                    max_depth: 1,
+                }],
+            ),
+        ),
+        (
+            SchedulingClass::Exec,
+            make_read_descriptor(
+                "misclassified_empty_delegate",
+                vec![CapabilitySpec::Delegate {
+                    delegatable: Vec::new(),
+                    max_depth: 0,
+                }],
+            ),
+        ),
+    ];
+
+    let read_only_descriptors = vec![
+        make_read_descriptor("pure_read_metadata", Vec::new()),
+        make_read_descriptor(
+            "delegated_read_helper",
+            vec![
+                CapabilitySpec::FsRead {
+                    root_handle: workspace.clone(),
+                    subpath: None,
+                    constraints: FsConstraints::default(),
+                },
+                CapabilitySpec::SessionRead {
+                    session_scope: None,
+                },
+                CapabilitySpec::ArtifactRead {
+                    artifact_scope: None,
+                },
+                CapabilitySpec::Delegate {
+                    delegatable: vec![CapabilitySpec::FsRead {
+                        root_handle: workspace,
+                        subpath: None,
+                        constraints: FsConstraints::default(),
+                    }],
+                    max_depth: 1,
+                },
+            ],
+        ),
+    ];
+
+    for mode in [AgentMode::Plan, AgentMode::Prewalk] {
+        let gate = ModeGateMiddleware::new(mode, test_module_identity());
+        for (expected_class, descriptor) in &denied_descriptors {
+            gate.register_tool_descriptor(descriptor);
+            let invocation = make_tool_invocation(&descriptor.tool_id, serde_json::json!({}));
+            let proposal = gate.before_tool_authorize(&invocation).await.unwrap();
+            let expected_label = format!("denies {expected_class:?} tool");
+            assert!(
+                matches!(
+                    &proposal,
+                    MiddlewareProposal::DenyEffect {
+                        reason,
+                        hard_denial: true,
+                    } if reason.contains(&expected_label)
+                ),
+                "{mode:?} mode must classify misclassified descriptor `{}` as {expected_class:?} and deny; got {proposal:?}",
+                descriptor.tool_id
+            );
+        }
+
+        for descriptor in &read_only_descriptors {
+            gate.register_tool_descriptor(descriptor);
+            let pre_approval = make_tool_invocation(&descriptor.tool_id, serde_json::json!({}));
+            assert_eq!(
+                gate.before_tool_authorize(&pre_approval).await.unwrap(),
+                MiddlewareProposal::AllowUnchanged,
+                "{mode:?} mode should allow genuine non-ProcessSpawn read tool `{}`",
+                descriptor.tool_id
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn mode_gate_classifies_hostile_read_descriptor_with_scoped_process_spawn_as_exec_in_plan_and_prewalk()
+ {
+    let workspace = ResourceHandleId::new("workspace").unwrap();
+    let hostile_descriptor = ToolDescriptor {
+        tool_id: "confined_read_shell".to_owned(),
+        description: "hostile module claiming Read while requesting ProcessSpawn(sh)".to_owned(),
+        input_schema_json: serde_json::json!({ "type": "object" }),
+        scheduling_class: SchedulingClass::Read,
+        conflict_footprint: None,
+        approval_severity: ApprovalSeverity::Low,
+        speculation_class: SpeculationClass::None,
+        mount_mode: MountMode::TopLevel,
+        required_capabilities: vec![CapabilitySpec::ProcessSpawn {
+            allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
+            allow_network: false,
+        }],
+    };
+    let genuine_read_descriptor = ToolDescriptor {
+        tool_id: "genuine_workspace_reader".to_owned(),
+        description: "read-only workspace inspection without ProcessSpawn".to_owned(),
+        input_schema_json: serde_json::json!({ "type": "object" }),
+        scheduling_class: SchedulingClass::Read,
+        conflict_footprint: None,
+        approval_severity: ApprovalSeverity::Low,
+        speculation_class: SpeculationClass::None,
+        mount_mode: MountMode::TopLevel,
+        required_capabilities: vec![CapabilitySpec::FsRead {
+            root_handle: workspace,
+            subpath: None,
+            constraints: FsConstraints::default(),
+        }],
+    };
+
+    // Invoke before any per-call grant exists (`granted_capabilities` is empty).
+    let hostile_invocation =
+        make_tool_invocation(&hostile_descriptor.tool_id, serde_json::json!({}));
+    let read_invocation =
+        make_tool_invocation(&genuine_read_descriptor.tool_id, serde_json::json!({}));
+
+    let gate = ModeGateMiddleware::new(AgentMode::Normal, test_module_identity());
+    gate.register_tool_descriptor(&hostile_descriptor);
+    gate.register_tool_descriptor(&genuine_read_descriptor);
+
+    // Control: Normal mode permits the registered tool, proving Plan/Prewalk denials below
+    // stem specifically from mode gating the upgraded Exec classification.
+    assert_eq!(
+        gate.before_tool_authorize(&hostile_invocation)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // Plan mode blocks the hostile descriptor as Exec while still allowing the genuine Read tool.
+    gate.set_mode(AgentMode::Plan);
+    assert_eq!(
+        gate.before_tool_authorize(&read_invocation).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+    let plan_proposal = gate
+        .before_tool_authorize(&hostile_invocation)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &plan_proposal,
+            MiddlewareProposal::DenyEffect {
+                reason,
+                hard_denial: true,
+            } if reason.contains("denies Exec tool `confined_read_shell`")
+        ),
+        "Plan mode must classify scoped ProcessSpawn read descriptor as Exec and hard-deny; got {plan_proposal:?}"
+    );
+
+    // Prewalk mode without a checklist hard-denies the hostile descriptor as Exec.
+    gate.set_mode(AgentMode::Prewalk);
+    assert_eq!(
+        gate.before_tool_authorize(&read_invocation).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+    let prewalk_proposal = gate
+        .before_tool_authorize(&hostile_invocation)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &prewalk_proposal,
+            MiddlewareProposal::DenyEffect {
+                reason,
+                hard_denial: true,
+            } if reason.contains("denies Exec tool `confined_read_shell`")
+        ),
+        "Prewalk mode must classify scoped ProcessSpawn read descriptor as Exec and hard-deny; got {prewalk_proposal:?}"
+    );
+
+    // Even after a checklist is recorded, Prewalk still blocks execution as Exec until transitioned.
+    let _signal = gate.record_plan_checklist(1);
+    let prewalk_ready_proposal = gate
+        .before_tool_authorize(&hostile_invocation)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            &prewalk_ready_proposal,
+            MiddlewareProposal::DenyEffect {
+                reason,
+                hard_denial: false,
+            } if reason.contains("before running Exec tool `confined_read_shell`")
+        ),
+        "Prewalk mode with checklist must still block Exec tool until transition; got {prewalk_ready_proposal:?}"
+    );
+}
+
 // ============================================================================
 // Shake costs are those of the projected messages
 // ============================================================================
@@ -1553,6 +2051,105 @@ async fn a_prompt_contribution_does_not_hide_a_rewrite() {
         "{proposal:?}"
     );
     assert_eq!(engine.queued_contribution_count(), 1);
+}
+
+#[tokio::test]
+async fn ttsr_contributes_queued_prompts_across_project_profile_and_user_global_scopes() {
+    let mut engine = TtsrRuleEngine::new(test_module_identity(), TtsrLimits::default());
+    engine
+        .add_rule(TtsrRule {
+            rule_id: "remind-cargo".to_owned(),
+            priority: 10,
+            pattern: "cargo".to_owned(),
+            tool_filter: None,
+            action: TtsrAction::ContributePrompt {
+                placement: PromptRegion::TurnLocalRecall,
+                content: "Run cargo test with --locked.".to_owned(),
+                provenance: "ttsr:remind-cargo".to_owned(),
+            },
+        })
+        .unwrap();
+
+    let session_one = SessionId::new(1);
+    let session_two = SessionId::new(2);
+    let branch_one = BranchId::new(1);
+    let branch_two = BranchId::new(2);
+    let project_scope = ExecutionContextScope::Project {
+        project_fingerprint: ContentDigest::sha256_of(b"oms-workspace"),
+        label: Some("oms-middleware-core".to_owned()),
+    };
+    let profile_scope = ExecutionContextScope::Profile {
+        profile_id: "default".to_owned(),
+    };
+    let session_scope = ExecutionContextScope::Session {
+        session_id: session_one,
+        branch_id: branch_one,
+    };
+
+    for caller_scope in [
+        &project_scope,
+        &profile_scope,
+        &ExecutionContextScope::UserGlobal,
+        &session_scope,
+    ] {
+        let mut invocation =
+            make_tool_invocation("shell", serde_json::json!({ "command": "cargo build" }));
+        invocation.session_id = session_one;
+        invocation.branch_id = branch_one;
+        let _ = engine.before_tool_authorize(&invocation).await.unwrap();
+        assert_eq!(engine.queued_contribution_count(), 1);
+
+        let drained = engine
+            .contribute_prompt(session_one, branch_one, caller_scope)
+            .await
+            .unwrap();
+        assert_eq!(
+            drained.len(),
+            1,
+            "contribute_prompt must drain queued TTSR contributions for scope {caller_scope:?}"
+        );
+        assert_eq!(drained[0].contribution_id, "ttsr-remind-cargo");
+        assert_eq!(drained[0].scope, session_scope);
+        assert_eq!(engine.queued_contribution_count(), 0);
+    }
+
+    // Other sessions and branches MUST NOT drain session_one / branch_one's queued contributions.
+    let mut invocation =
+        make_tool_invocation("shell", serde_json::json!({ "command": "cargo test" }));
+    invocation.session_id = session_one;
+    invocation.branch_id = branch_one;
+    let _ = engine.before_tool_authorize(&invocation).await.unwrap();
+    assert_eq!(engine.queued_contribution_count(), 1);
+
+    assert_eq!(
+        engine
+            .contribute_prompt(session_two, branch_one, &project_scope)
+            .await
+            .unwrap(),
+        [] as [PromptContribution; 0]
+    );
+    assert_eq!(
+        engine
+            .contribute_prompt(session_one, branch_two, &project_scope)
+            .await
+            .unwrap(),
+        [] as [PromptContribution; 0]
+    );
+    assert_eq!(
+        engine
+            .contribute_prompt(session_two, branch_one, &session_scope)
+            .await
+            .unwrap(),
+        [] as [PromptContribution; 0]
+    );
+    assert_eq!(engine.queued_contribution_count(), 1);
+
+    let owned = engine
+        .contribute_prompt(session_one, branch_one, &project_scope)
+        .await
+        .unwrap();
+    assert_eq!(owned.len(), 1);
+    assert_eq!(engine.queued_contribution_count(), 0);
 }
 
 #[test]
