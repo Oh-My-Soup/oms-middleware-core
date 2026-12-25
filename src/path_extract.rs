@@ -11,20 +11,120 @@ pub(crate) const MAX_EXTRACTED_PATHS: usize = 64;
 /// Hard upper bound on byte length of a single extracted path (`CS-37`).
 const MAX_PATH_BYTES: usize = 4096;
 
-/// Normalize path separators (`\` -> `/`) and strip redundant leading `./` prefixes.
+/// Hard upper bound on total path candidate inspections per payload (`CS-37`).
+const MAX_CANDIDATE_INSPECTIONS: usize = 1024;
+
+/// Result of bounded path extraction including truncation/unparsed-input signal (`CS-34`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExtractedPaths {
+    pub(crate) paths: Vec<String>,
+    /// `true` if distinct paths exceeded [`MAX_EXTRACTED_PATHS`], nesting exceeded `MAX_DEPTH`,
+    /// or the inspection cap was exhausted.
+    pub(crate) truncated: bool,
+    /// `true` if a recognized path field contained a non-string or unnormalizable path value.
+    pub(crate) has_invalid_path: bool,
+}
+
+/// Lexically normalize path separators (`\` -> `/`), redundant `./` and `/./` segments,
+/// repeated `//` separators (preserving URL `scheme://` and Windows `C:/` prefixes), and
+/// resolvable `..` parent segments (`x/../src/core.rs` -> `src/core.rs`).
 pub(crate) fn normalize_rel_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_PATH_BYTES || trimmed.bytes().any(|byte| byte == 0)
     {
         return None;
     }
-    let normalized = trimmed.replace('\\', "/");
-    let stripped = normalized.strip_prefix("./").unwrap_or(normalized.as_str());
-    if stripped.is_empty() {
-        None
-    } else {
-        Some(stripped.to_owned())
+
+    let replaced = trimmed.replace('\\', "/");
+    let (prefix, rest, is_absolute) = split_path_prefix(&replaced);
+
+    let mut stack: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if let Some(&last) = stack.last() {
+                    if last != ".." {
+                        stack.pop();
+                        continue;
+                    }
+                }
+                if !is_absolute {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
     }
+
+    if prefix.is_empty() && stack.is_empty() {
+        return None;
+    }
+
+    let mut out = String::with_capacity(replaced.len());
+    out.push_str(prefix);
+    for (idx, seg) in stack.iter().enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Returns `true` when a normalized path still contains an unresolved `..` parent traversal
+/// segment (e.g. `../outside/core.rs` or `local://../escape.md`).
+pub(crate) fn has_unresolved_parent_traversal(normalized_path: &str) -> bool {
+    let (_, rest, _) = split_path_prefix(normalized_path);
+    rest.split('/').any(|seg| seg == "..")
+}
+
+/// Split an already-`/`-normalized path into `(prefix, remainder, is_absolute)` while
+/// preserving URL schemes (`local://`, `https://`), Windows drive prefixes (`C:/`, `C:`),
+/// and POSIX root (`/`).
+fn split_path_prefix(path: &str) -> (&str, &str, bool) {
+    if let Some(scheme_pos) = path.find("://") {
+        let scheme = path.get(..scheme_pos).unwrap_or("");
+        let valid_scheme = !scheme.is_empty()
+            && scheme
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+        if valid_scheme {
+            let prefix_end = scheme_pos.saturating_add(3);
+            return (
+                path.get(..prefix_end).unwrap_or(""),
+                path.get(prefix_end..).unwrap_or(""),
+                false,
+            );
+        }
+    }
+
+    let bytes = path.as_bytes();
+    if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':') {
+        if bytes.get(2) == Some(&b'/') {
+            return (
+                path.get(..3).unwrap_or(""),
+                path.get(3..).unwrap_or(""),
+                true,
+            );
+        }
+        return (
+            path.get(..2).unwrap_or(""),
+            path.get(2..).unwrap_or(""),
+            false,
+        );
+    }
+
+    if let Some(rest) = path.strip_prefix('/') {
+        return ("/", rest, true);
+    }
+
+    ("", path, false)
 }
 
 /// Strip trailing `:line-range` / `:raw` read selectors to obtain the base file path while
@@ -57,48 +157,118 @@ pub(crate) fn strip_read_selector(raw: &str) -> String {
     trimmed.get(..first_colon).unwrap_or(trimmed).to_owned()
 }
 
+/// Extract normalized candidate file paths from tool arguments or result details JSON,
+/// reporting whether extraction hit bounds or encountered unnormalizable path entries.
+pub(crate) fn extract_paths_from_json_checked(value: &serde_json::Value) -> ExtractedPaths {
+    let mut paths = BTreeSet::new();
+    let mut state = ExtractState {
+        inspected: 0,
+        truncated: false,
+        has_invalid_path: false,
+    };
+    collect_paths_from_value(value, &mut paths, &mut state, 0);
+    ExtractedPaths {
+        paths: paths.into_iter().collect(),
+        truncated: state.truncated,
+        has_invalid_path: state.has_invalid_path,
+    }
+}
+
 /// Extract normalized candidate file paths from tool arguments or result details JSON.
 ///
 /// Inspects common path fields (`path`, `file`, `file_path`, `target_path`, `old_path`,
 /// `new_path`, `source`, `destination`, `paths`, `files`, `touched_files`, `modified_paths`),
-/// nested `edits[].path` arrays, and `apply_patch`-style `*** Update File:` headers.
+/// nested `edits[].path` arrays, `apply_patch`-style `*** Update File:` headers, and
+/// Hashline `[PATH#TAG]` headers.
 pub(crate) fn extract_paths_from_json(value: &serde_json::Value) -> Vec<String> {
-    let mut paths = BTreeSet::new();
-    collect_paths_from_value(value, &mut paths, 0);
-    paths.into_iter().collect()
+    extract_paths_from_json_checked(value).paths
 }
 
-fn push_candidate(raw: &str, out: &mut BTreeSet<String>) {
-    if out.len() >= MAX_EXTRACTED_PATHS {
+struct ExtractState {
+    inspected: usize,
+    truncated: bool,
+    has_invalid_path: bool,
+}
+
+fn push_candidate(raw: &str, out: &mut BTreeSet<String>, state: &mut ExtractState, strict: bool) {
+    if state.inspected >= MAX_CANDIDATE_INSPECTIONS {
+        state.truncated = true;
         return;
     }
-    if let Some(norm) = normalize_rel_path(raw) {
-        out.insert(norm);
+    state.inspected = state.inspected.saturating_add(1);
+
+    let Some(norm) = normalize_rel_path(raw) else {
+        if strict {
+            state.has_invalid_path = true;
+        }
+        return;
+    };
+    if out.contains(&norm) {
+        return;
     }
+    if out.len() >= MAX_EXTRACTED_PATHS {
+        state.truncated = true;
+        return;
+    }
+    out.insert(norm);
 }
 
-fn collect_patch_header_paths(patch_text: &str, out: &mut BTreeSet<String>) {
+fn collect_patch_header_paths(
+    patch_text: &str,
+    out: &mut BTreeSet<String>,
+    state: &mut ExtractState,
+) {
     const PREFIXES: &[&str] = &[
         "*** Update File:",
         "*** Add File:",
         "*** Delete File:",
         "*** Move to:",
     ];
-    for line in patch_text.lines() {
-        if out.len() >= MAX_EXTRACTED_PATHS {
+    for line in patch_text.split(['\n', '\r']) {
+        if state.truncated {
             break;
         }
         let trimmed = line.trim();
+        let mut matched_apply_patch = false;
         for prefix in PREFIXES {
             if let Some(rest) = trimmed.strip_prefix(prefix) {
-                push_candidate(rest, out);
+                push_candidate(rest, out, state, true);
+                matched_apply_patch = true;
                 break;
+            }
+        }
+        if matched_apply_patch {
+            continue;
+        }
+        if let Some(inside) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            if !inside.contains('[') && !inside.contains(']') {
+                if let Some((path_part, tag)) = inside.rsplit_once('#') {
+                    if !tag.is_empty()
+                        && tag
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                    {
+                        let unquoted = path_part
+                            .strip_prefix('"')
+                            .and_then(|rest| rest.strip_suffix('"'))
+                            .unwrap_or(path_part);
+                        push_candidate(unquoted, out, state, false);
+                    }
+                }
             }
         }
     }
 }
 
-fn collect_paths_from_value(value: &serde_json::Value, out: &mut BTreeSet<String>, depth: usize) {
+fn collect_paths_from_value(
+    value: &serde_json::Value,
+    out: &mut BTreeSet<String>,
+    state: &mut ExtractState,
+    depth: usize,
+) {
     const MAX_DEPTH: usize = 4;
     const SINGLE_PATH_KEYS: &[&str] = &[
         "path",
@@ -128,7 +298,7 @@ fn collect_paths_from_value(value: &serde_json::Value, out: &mut BTreeSet<String
     ];
     const PATCH_TEXT_KEYS: &[&str] = &["patch", "input", "diff"];
 
-    if depth > MAX_DEPTH || out.len() >= MAX_EXTRACTED_PATHS {
+    if state.truncated {
         return;
     }
 
@@ -136,29 +306,56 @@ fn collect_paths_from_value(value: &serde_json::Value, out: &mut BTreeSet<String
         return;
     };
 
+    if depth > MAX_DEPTH {
+        if !map.is_empty() {
+            state.truncated = true;
+        }
+        return;
+    }
+
     for key in SINGLE_PATH_KEYS {
-        if let Some(serde_json::Value::String(raw)) = map.get(*key) {
-            push_candidate(raw, out);
+        if let Some(val) = map.get(*key) {
+            match val {
+                serde_json::Value::String(raw) => push_candidate(raw, out, state, true),
+                serde_json::Value::Null => {}
+                _ => state.has_invalid_path = true,
+            }
+            if state.truncated {
+                return;
+            }
         }
     }
 
     for key in LIST_PATH_KEYS {
-        if let Some(serde_json::Value::Array(items)) = map.get(*key) {
-            for item in items {
-                if out.len() >= MAX_EXTRACTED_PATHS {
-                    break;
+        if let Some(val) = map.get(*key) {
+            match val {
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        if state.truncated {
+                            return;
+                        }
+                        match item {
+                            serde_json::Value::String(raw) => push_candidate(raw, out, state, true),
+                            _ => state.has_invalid_path = true,
+                        }
+                    }
                 }
-                if let serde_json::Value::String(raw) = item {
-                    push_candidate(raw, out);
-                }
+                serde_json::Value::Null => {}
+                _ => state.has_invalid_path = true,
+            }
+            if state.truncated {
+                return;
             }
         }
     }
 
     for key in PATCH_TEXT_KEYS {
         if let Some(serde_json::Value::String(text)) = map.get(*key) {
-            if text.contains("*** ") {
-                collect_patch_header_paths(text, out);
+            if text.contains("*** ") || text.contains('[') {
+                collect_patch_header_paths(text, out, state);
+            }
+            if state.truncated {
+                return;
             }
         }
     }
@@ -166,10 +363,10 @@ fn collect_paths_from_value(value: &serde_json::Value, out: &mut BTreeSet<String
     for nested_key in ["edits", "operations", "changes"] {
         if let Some(serde_json::Value::Array(items)) = map.get(nested_key) {
             for item in items {
-                if out.len() >= MAX_EXTRACTED_PATHS {
-                    break;
+                if state.truncated {
+                    return;
                 }
-                collect_paths_from_value(item, out, depth.saturating_add(1));
+                collect_paths_from_value(item, out, state, depth.saturating_add(1));
             }
         }
     }

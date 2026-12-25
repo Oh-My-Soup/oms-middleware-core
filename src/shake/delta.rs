@@ -297,7 +297,7 @@ impl CompactionOverlay {
         recorded_at_unix_ms: u64,
     ) -> ShakeDelta {
         let projected = self.apply(original);
-        let tokens_before = estimate_transcript_tokens(original).max(self.initial_cost);
+        let tokens_before = estimate_transcript_tokens(original);
         let tokens_after = estimate_transcript_tokens(&projected);
         let bytes_before = estimate_transcript_bytes(original);
         let bytes_after = estimate_transcript_bytes(&projected);

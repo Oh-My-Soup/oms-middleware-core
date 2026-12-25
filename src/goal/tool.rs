@@ -11,7 +11,7 @@ use oms_contracts::{
 use oms_sdk::{Clock, SdkError, SystemClock, Tool, ToolExecutionContext};
 use serde::{Deserialize, Serialize};
 
-use crate::goal::{GoalController, GoalRecord, budget::format_usd_micros};
+use crate::goal::{GoalController, GoalRecord, budget::format_usd_micros, state::GoalScopedError};
 
 /// Canonical tool identifier for [`GoalTool`].
 pub const GOAL_TOOL_ID: &str = "goal";
@@ -114,7 +114,7 @@ impl Tool for GoalTool {
                     "summary": { "type": "string", "description": "Milestone or completion summary." },
                     "reason": { "type": "string", "description": "Blocker reason (required for op=blocker)." },
                     "requires_user_input": { "type": "boolean", "description": "Whether the blocker requires user intervention." },
-                    "token_budget": { "type": "integer", "minimum": 1, "description": "Optional token budget override for op=create." }
+                    "token_budget": { "type": "integer", "minimum": 1, "description": "Optional token budget cap for op=create (may only tighten an operator-configured ceiling)." }
                 }
             }),
             scheduling_class: SchedulingClass::Write,
@@ -158,90 +158,102 @@ impl Tool for GoalTool {
             })?;
         let now_ms = self.clock.now_unix_ms();
 
-        let (goal, completion_report) = match input.op {
+        let (goal, cfg, completion_report) = match input.op {
             GoalToolOperation::Create => {
                 let objective = input.objective.unwrap_or_default();
-                if let Some(budget_tokens) = input.token_budget {
-                    let mut cfg = self.controller.budget_config();
-                    cfg.max_tokens = Some(budget_tokens);
-                    self.controller
-                        .set_budget_config(cfg)
-                        .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-                }
-                let created = self
+                let (created, cfg) = self
                     .controller
-                    .create_goal(
+                    .create_goal_for_tool(
                         invocation.session_id,
                         invocation.branch_id,
-                        objective,
+                        &objective,
                         input.acceptance_criteria,
+                        input.token_budget,
                         now_ms,
                     )
-                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-                (Some(created), None)
+                    .map_err(map_scoped_error)?;
+                (Some(created), cfg, None)
             }
-            GoalToolOperation::Get => (self.controller.current_goal(), None),
+            GoalToolOperation::Get => {
+                let (goal, cfg) = self
+                    .controller
+                    .current_goal_for_scope(invocation.session_id, invocation.branch_id)
+                    .map_err(map_scoped_error)?;
+                (goal, cfg, None)
+            }
             GoalToolOperation::Milestone => {
                 let summary = input.summary.unwrap_or_default();
-                let updated = self
+                let (updated, cfg) = self
                     .controller
-                    .record_milestone(summary, invocation.turn_id, now_ms)
-                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-                (Some(updated), None)
+                    .record_milestone_for_scope(
+                        invocation.session_id,
+                        invocation.branch_id,
+                        &summary,
+                        invocation.turn_id,
+                        now_ms,
+                    )
+                    .map_err(map_scoped_error)?;
+                (Some(updated), cfg, None)
             }
             GoalToolOperation::Blocker => {
                 let reason = input.reason.unwrap_or_default();
-                let updated = self
+                let (updated, cfg) = self
                     .controller
-                    .declare_blocker(
-                        reason,
+                    .declare_blocker_for_scope(
+                        invocation.session_id,
+                        invocation.branch_id,
+                        &reason,
                         input.requires_user_input,
                         invocation.turn_id,
                         now_ms,
                     )
-                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-                (Some(updated), None)
+                    .map_err(map_scoped_error)?;
+                (Some(updated), cfg, None)
             }
             GoalToolOperation::Complete => {
                 let summary = input
                     .summary
                     .unwrap_or_else(|| "Goal completed.".to_owned());
-                let completed = self
+                let (completed, cfg) = self
                     .controller
-                    .complete_goal(summary.clone(), now_ms)
-                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
+                    .complete_goal_for_scope(
+                        invocation.session_id,
+                        invocation.branch_id,
+                        &summary,
+                        now_ms,
+                    )
+                    .map_err(map_scoped_error)?;
                 let report = format!(
                     "Goal achieved: {summary} (tokens: {}, elapsed: {} ms, spend: {}).",
                     completed.tokens_used,
                     completed.elapsed_ms,
                     format_usd_micros(completed.cost_micros_usd)
                 );
-                (Some(completed), Some(report))
+                (Some(completed), cfg, Some(report))
             }
             GoalToolOperation::Pause => {
-                let paused = self
+                let (paused, cfg) = self
                     .controller
-                    .pause_goal(now_ms)
-                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-                (Some(paused), None)
+                    .pause_goal_for_scope(invocation.session_id, invocation.branch_id, now_ms)
+                    .map_err(map_scoped_error)?;
+                (Some(paused), cfg, None)
             }
             GoalToolOperation::Resume => {
-                let resumed = self
+                let (resumed, cfg) = self
                     .controller
-                    .resume_goal(now_ms)
-                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-                (Some(resumed), None)
+                    .resume_goal_for_scope(invocation.session_id, invocation.branch_id, now_ms)
+                    .map_err(map_scoped_error)?;
+                (Some(resumed), cfg, None)
             }
             GoalToolOperation::Drop => {
-                let dropped = self
+                let (dropped, cfg) = self
                     .controller
-                    .drop_goal(now_ms)
-                    .map_err(|err| SdkError::InvalidArgument(err.to_string()))?;
-                (Some(dropped), None)
+                    .drop_goal_for_scope(invocation.session_id, invocation.branch_id, now_ms)
+                    .map_err(map_scoped_error)?;
+                (Some(dropped), cfg, None)
             }
         };
 
-        let cfg = self.controller.budget_config();
         let remaining_tokens = goal.as_ref().and_then(|rec| {
             cfg.max_tokens
                 .map(|limit| limit.saturating_sub(rec.tokens_used))
@@ -293,5 +305,14 @@ impl Tool for GoalTool {
             is_error: false,
             artifacts: Vec::new(),
         })
+    }
+}
+
+fn map_scoped_error(err: GoalScopedError) -> SdkError {
+    match err {
+        GoalScopedError::ScopeMismatch(msg) | GoalScopedError::BudgetAmplification(msg) => {
+            SdkError::CapabilityDenied(msg)
+        }
+        GoalScopedError::Controller(inner) => SdkError::InvalidArgument(inner.to_string()),
     }
 }

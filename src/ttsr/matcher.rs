@@ -110,17 +110,17 @@ pub trait TtsrRuleJudge: Send + Sync {
 }
 
 #[derive(Debug)]
-pub(crate) enum CompiledPattern {
+pub(super) enum CompiledPattern {
     Regex(Regex),
     Structural(CompiledStructuralPattern),
     Judge(CompiledJudgePattern),
 }
 
 #[derive(Debug)]
-pub(crate) struct CompiledJudgePattern {
-    pub(crate) question: String,
-    pub(crate) prefilter: Option<Regex>,
-    pub(crate) threshold_bps: u16,
+pub(super) struct CompiledJudgePattern {
+    pub(super) question: String,
+    pub(super) prefilter: Option<Regex>,
+    pub(super) threshold_bps: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,14 +148,14 @@ struct SourceToken {
 }
 
 #[derive(Debug)]
-pub(crate) struct CompiledStructuralPattern {
+pub(super) struct CompiledStructuralPattern {
     elems: Vec<PatternElem>,
     languages: Vec<String>,
     skip_comments: bool,
 }
 
 impl CompiledPattern {
-    pub(crate) fn compile(
+    pub(super) fn compile(
         rule_id: &str,
         kind: &TtsrPatternKind,
         regex_size_limit_bytes: usize,
@@ -206,13 +206,13 @@ impl CompiledPattern {
         }
     }
 
-    pub(crate) const fn is_judge(&self) -> bool {
+    pub(super) const fn is_judge(&self) -> bool {
         matches!(self, Self::Judge(_))
     }
 
     /// Evaluate synchronous patterns (`Regex`, `Structural`, `AstPattern`), returning a
     /// bounded matched excerpt on hit.
-    pub(crate) fn match_sync(&self, text: &str, file_paths: &[String]) -> Option<String> {
+    pub(super) fn match_sync(&self, text: &str, file_paths: &[String]) -> Option<String> {
         match self {
             Self::Regex(regex) => regex
                 .find(text)
@@ -223,7 +223,7 @@ impl CompiledPattern {
     }
 }
 
-pub(crate) fn compile_bounded_regex(
+fn compile_bounded_regex(
     rule_id: &str,
     pattern: &str,
     regex_size_limit_bytes: usize,
@@ -251,18 +251,20 @@ fn compile_structural_pattern(
             reason: "structural/AST pattern must not be empty".to_owned(),
         });
     }
-    let elems = tokenize_pattern(trimmed);
+    let normalized_langs: Vec<String> = languages
+        .iter()
+        .map(|lang| canonical_language_alias(lang))
+        .filter(|lang| !lang.is_empty())
+        .collect();
+    let rust_mode =
+        normalized_langs.len() == 1 && normalized_langs.first().map(String::as_str) == Some("rust");
+    let elems = tokenize_pattern(trimmed, rust_mode);
     if elems.is_empty() {
         return Err(MiddlewareError::InvalidRule {
             rule_id: rule_id.to_owned(),
             reason: "structural/AST pattern produced no matchable tokens".to_owned(),
         });
     }
-    let normalized_langs: Vec<String> = languages
-        .iter()
-        .map(|lang| canonical_language_alias(lang))
-        .filter(|lang| !lang.is_empty())
-        .collect();
     Ok(CompiledStructuralPattern {
         elems,
         languages: normalized_langs,
@@ -275,7 +277,10 @@ impl CompiledStructuralPattern {
         if !self.languages.is_empty() && !matches_any_language(file_paths, &self.languages) {
             return None;
         }
-        let tokens = tokenize_source(text, self.skip_comments);
+        let rust_mode = (self.languages.len() == 1
+            && self.languages.first().map(String::as_str) == Some("rust"))
+            || (!file_paths.is_empty() && file_paths.iter().all(|path| is_rust_path(path)));
+        let tokens = tokenize_source(text, self.skip_comments, rust_mode);
         if tokens.is_empty() {
             return None;
         }
@@ -498,8 +503,8 @@ const fn matching_closing_delim(open: char) -> Option<char> {
     }
 }
 
-fn tokenize_pattern(pattern: &str) -> Vec<PatternElem> {
-    let raw = tokenize_source(pattern, false);
+fn tokenize_pattern(pattern: &str, rust_mode: bool) -> Vec<PatternElem> {
+    let raw = tokenize_source(pattern, false, rust_mode);
     let mut out = Vec::with_capacity(raw.len());
     let mut idx = 0usize;
     while let Some(tok) = raw.get(idx) {
@@ -547,7 +552,7 @@ fn is_metavar_ident(ident: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
 }
 
-fn tokenize_source(text: &str, skip_comments: bool) -> Vec<SourceToken> {
+fn tokenize_source(text: &str, skip_comments: bool, rust_mode: bool) -> Vec<SourceToken> {
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut idx = 0usize;
@@ -572,17 +577,61 @@ fn tokenize_source(text: &str, skip_comments: bool) -> Vec<SourceToken> {
         }
         if skip_comments && byte == b'/' && bytes.get(idx.saturating_add(1)) == Some(&b'*') {
             idx = idx.saturating_add(2);
+            let mut closed = false;
             while idx.saturating_add(1) < bytes.len() {
                 if bytes.get(idx) == Some(&b'*') && bytes.get(idx.saturating_add(1)) == Some(&b'/')
                 {
                     idx = idx.saturating_add(2);
+                    closed = true;
                     break;
                 }
                 idx = idx.saturating_add(1);
             }
+            if !closed {
+                idx = bytes.len();
+            }
             continue;
         }
-        if matches!(byte, b'"' | b'\'' | b'`') {
+        if byte == b'\'' {
+            let start = idx;
+            if let Some(end) = try_lex_char_literal(text, bytes, start) {
+                let slice = text.get(start..end).unwrap_or("");
+                tokens.push(SourceToken {
+                    kind: TokenKind::StringLit(slice.to_owned()),
+                    byte_start: start,
+                    byte_end: end,
+                });
+                idx = end;
+                continue;
+            }
+            if rust_mode || looks_like_rust_lifetime(bytes, start, &tokens) {
+                idx = idx.saturating_add(1);
+                tokens.push(SourceToken {
+                    kind: TokenKind::Punct('\''),
+                    byte_start: start,
+                    byte_end: idx,
+                });
+                continue;
+            }
+            if let Some(end) = try_lex_single_quoted_string_same_line(bytes, start) {
+                let slice = text.get(start..end).unwrap_or("");
+                tokens.push(SourceToken {
+                    kind: TokenKind::StringLit(slice.to_owned()),
+                    byte_start: start,
+                    byte_end: end,
+                });
+                idx = end;
+                continue;
+            }
+            idx = idx.saturating_add(1);
+            tokens.push(SourceToken {
+                kind: TokenKind::Punct('\''),
+                byte_start: start,
+                byte_end: idx,
+            });
+            continue;
+        }
+        if matches!(byte, b'"' | b'`') {
             let quote = byte;
             let start = idx;
             idx = idx.saturating_add(1);
@@ -661,6 +710,124 @@ fn tokenize_source(text: &str, skip_comments: bool) -> Vec<SourceToken> {
     tokens
 }
 
+fn try_lex_char_literal(text: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let after_open = start.saturating_add(1);
+    let &first = bytes.get(after_open)?;
+    if first == b'\\' {
+        let esc = bytes.get(after_open.saturating_add(1)).copied()?;
+        if matches!(esc, b'\'' | b'\\') {
+            let close_pos = after_open.saturating_add(2);
+            return (bytes.get(close_pos) == Some(&b'\'')).then_some(close_pos.saturating_add(1));
+        }
+        let max_end = after_open.saturating_add(16).min(bytes.len());
+        let mut cursor = after_open.saturating_add(1);
+        while cursor < max_end {
+            let &ch = bytes.get(cursor)?;
+            if ch == b'\'' {
+                return Some(cursor.saturating_add(1));
+            }
+            if !ch.is_ascii_alphanumeric() && !matches!(ch, b'{' | b'}' | b'_') {
+                return None;
+            }
+            cursor = cursor.saturating_add(1);
+        }
+        return None;
+    }
+
+    let ch = text.get(after_open..)?.chars().next()?;
+    if matches!(ch, '\'' | '\n' | '\r') {
+        return None;
+    }
+    let close_pos = after_open.saturating_add(ch.len_utf8());
+    (bytes.get(close_pos) == Some(&b'\'')).then_some(close_pos.saturating_add(1))
+}
+
+fn looks_like_rust_lifetime(bytes: &[u8], start: usize, prior_tokens: &[SourceToken]) -> bool {
+    let ident_start = start.saturating_add(1);
+    let Some(&first) = bytes.get(ident_start) else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic() && first != b'_' {
+        return false;
+    }
+    let mut ident_end = ident_start.saturating_add(1);
+    while bytes
+        .get(ident_end)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        ident_end = ident_end.saturating_add(1);
+    }
+    if bytes.get(ident_end) == Some(&b'\'') {
+        return false;
+    }
+
+    if matches!(bytes.get(ident_end), Some(b'>' | b':')) {
+        return true;
+    }
+
+    if let Some(prev) = prior_tokens.last() {
+        let preceded_by_lifetime_intro = match &prev.kind {
+            TokenKind::Punct('<' | '&' | '+') => true,
+            TokenKind::Ident(word) => {
+                matches!(word.as_str(), "mut" | "break" | "continue" | "dyn" | "for")
+            }
+            _ => false,
+        };
+        if preceded_by_lifetime_intro {
+            return true;
+        }
+    }
+
+    // Handle multi-lifetime lists like `struct Foo<'a, 'b, 'c>` where `, 'b` follows `'a,`.
+    if prior_tokens.len() >= 3 {
+        let tail_start = prior_tokens.len().saturating_sub(3);
+        if let Some([tok_quote, tok_ident, tok_comma]) = prior_tokens.get(tail_start..) {
+            if tok_quote.kind == TokenKind::Punct('\'')
+                && matches!(tok_ident.kind, TokenKind::Ident(_))
+                && tok_comma.kind == TokenKind::Punct(',')
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn try_lex_single_quoted_string_same_line(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut cursor = start.saturating_add(1);
+    while let Some(&next_b) = bytes.get(cursor) {
+        cursor = cursor.saturating_add(1);
+        if next_b == b'\\' {
+            if bytes
+                .get(cursor)
+                .is_some_and(|escaped| matches!(escaped, b'\n' | b'\r'))
+            {
+                return None;
+            }
+            cursor = cursor.saturating_add(1).min(bytes.len());
+            continue;
+        }
+        if matches!(next_b, b'\n' | b'\r') {
+            return None;
+        }
+        if next_b == b'\'' {
+            return Some(cursor);
+        }
+    }
+    None
+}
+
+fn is_rust_path(raw_path: &str) -> bool {
+    let Some(norm) = normalize_rel_path(raw_path) else {
+        return false;
+    };
+    let filename = norm.rsplit('/').next().unwrap_or(norm.as_str());
+    filename
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| canonical_language_alias(ext) == "rust")
+}
+
 fn canonical_language_alias(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "rs" | "rust" => "rust".to_owned(),
@@ -695,7 +862,7 @@ fn matches_any_language(file_paths: &[String], expected_langs: &[String]) -> boo
 }
 
 /// Build a bounded single-line excerpt surrounding `[match_start, match_end)`.
-pub(crate) fn build_excerpt(text: &str, match_start: usize, match_end: usize) -> String {
+fn build_excerpt(text: &str, match_start: usize, match_end: usize) -> String {
     let safe_start = floor_char_boundary(text, match_start.min(text.len()));
     let safe_end = floor_char_boundary(text, match_end.min(text.len()).max(safe_start));
 
@@ -728,12 +895,22 @@ pub(crate) fn build_excerpt(text: &str, match_start: usize, match_end: usize) ->
     }
 }
 
-pub(crate) fn floor_char_boundary(text: &str, mut byte_idx: usize) -> usize {
+pub(super) fn floor_char_boundary(text: &str, mut byte_idx: usize) -> usize {
     if byte_idx >= text.len() {
         return text.len();
     }
     while byte_idx > 0 && !text.is_char_boundary(byte_idx) {
         byte_idx = byte_idx.saturating_sub(1);
+    }
+    byte_idx
+}
+
+pub(super) fn ceil_char_boundary(text: &str, mut byte_idx: usize) -> usize {
+    if byte_idx >= text.len() {
+        return text.len();
+    }
+    while byte_idx < text.len() && !text.is_char_boundary(byte_idx) {
+        byte_idx = byte_idx.saturating_add(1);
     }
     byte_idx
 }

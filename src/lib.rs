@@ -44,6 +44,7 @@ pub mod plan_mode;
 pub mod prewalk;
 pub mod shake;
 pub mod snapcompact;
+mod tool_class;
 pub mod ttsr;
 
 pub use board_guard::{
@@ -94,10 +95,11 @@ pub use plan_mode::{
 };
 pub use prewalk::{
     AUTO_PREWALK_MIN_PROBABILITY_BPS, AutoPrewalkPolicy, HeuristicPrewalkClassifier,
-    MAX_PREWALK_CHECKLIST_ITEMS, MAX_PREWALK_CONTINUE_NUDGES, PrewalkApprovalPolicy,
-    PrewalkArtifact, PrewalkAutoOutcome, PrewalkClassificationDecision, PrewalkClassificationInput,
-    PrewalkComplexityClassifier, PrewalkConfig, PrewalkController, PrewalkHandoffOutcome,
-    PrewalkPhase, PrewalkRoute, PrewalkSubmitOutcome, PrewalkTargetModel, extract_checklist_items,
+    MAX_PREWALK_CHECKLIST_ITEMS, MAX_PREWALK_CONTINUE_NUDGES, PREWALK_APPROVAL_TOOL_ID,
+    PrewalkApprovalPolicy, PrewalkArtifact, PrewalkAutoOutcome, PrewalkClassificationDecision,
+    PrewalkClassificationInput, PrewalkComplexityClassifier, PrewalkConfig, PrewalkController,
+    PrewalkHandoffOutcome, PrewalkPhase, PrewalkRoute, PrewalkSubmitOutcome, PrewalkTargetModel,
+    extract_checklist_items,
 };
 pub use shake::{
     CompactionOverlay, DEFAULT_SHAKE_PROTECT_RECENT_ENTRIES, EntryOverlayAction,

@@ -39,7 +39,7 @@ pub enum InterruptMode {
 
 impl InterruptMode {
     /// Precedence rank (`AbortAndRewind > InjectNextTurn > Warn`).
-    pub(crate) const fn precedence(self) -> u8 {
+    const fn precedence(self) -> u8 {
         match self {
             Self::Warn => 1,
             Self::InjectNextTurn => 2,
@@ -47,7 +47,7 @@ impl InterruptMode {
         }
     }
 
-    pub(crate) const fn stronger(self, other: Self) -> Self {
+    pub(super) const fn stronger(self, other: Self) -> Self {
         if self.precedence() >= other.precedence() {
             self
         } else {
@@ -179,7 +179,8 @@ const fn default_enabled() -> bool {
 
 impl TtsrRuleSpec {
     /// Construct a new [`TtsrRuleSpec`] with sensible defaults (`enabled = true`,
-    /// `repeat_mode = RepeatMode::Once`, `interrupt_mode = InterruptMode::InjectNextTurn`).
+    /// `repeat_mode = RepeatMode::EveryTurn` matching [`RepeatMode::default`],
+    /// `interrupt_mode = InterruptMode::InjectNextTurn`).
     pub fn new(
         rule_id: impl Into<String>,
         priority: i32,
@@ -195,7 +196,7 @@ impl TtsrRuleSpec {
             sources: Vec::new(),
             tool_filter: None,
             path_globs: Vec::new(),
-            repeat_mode: RepeatMode::Once,
+            repeat_mode: RepeatMode::default(),
             interrupt_mode: InterruptMode::InjectNextTurn,
             action,
             rule_source: None,
@@ -280,7 +281,7 @@ pub struct TtsrStreamDecision {
 }
 
 impl TtsrStreamDecision {
-    pub(crate) fn empty(buffer_truncated: bool) -> Self {
+    pub(super) fn empty(buffer_truncated: bool) -> Self {
         Self {
             matched_rule_ids: Vec::new(),
             interrupt_mode: None,

@@ -4,6 +4,8 @@
 //! (`AgentMode::Prewalk`, `[P1-07]`).
 
 mod classifier;
+mod policy;
+mod types;
 
 use std::{
     collections::BTreeMap,
@@ -12,274 +14,42 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    BlobRef, BranchId, CapabilitySpec, ContentDigest, ExecutionContextScope, MiddlewareProposal,
-    ModuleIdentity, PromptContribution, PromptRegion, SchedulingClass, SessionId, ThinkingEffort,
-    ToolInvocation, TrustClass,
+    ApprovalDecision, ApprovalRequest, BlobRef, BranchId, ContentDigest, ExecutionContextScope,
+    LogicalCallId, MiddlewareProposal, ModuleIdentity, PromptContribution, PromptRegion,
+    SchedulingClass, SessionId, ToolInvocation, TrustClass,
 };
-use oms_sdk::{Middleware, SdkError};
-use serde::{Deserialize, Serialize};
+use oms_sdk::{Middleware, SdkError, TrustedApprovalChannel};
 
-pub use self::classifier::{
-    AUTO_PREWALK_MIN_PROBABILITY_BPS, HeuristicPrewalkClassifier, PrewalkClassificationDecision,
-    PrewalkClassificationInput, PrewalkComplexityClassifier, PrewalkRoute,
+pub use self::{
+    classifier::{
+        AUTO_PREWALK_MIN_PROBABILITY_BPS, HeuristicPrewalkClassifier,
+        PrewalkClassificationDecision, PrewalkClassificationInput, PrewalkComplexityClassifier,
+        PrewalkRoute,
+    },
+    policy::PREWALK_APPROVAL_TOOL_ID,
+    types::{
+        AutoPrewalkPolicy, MAX_PREWALK_CHECKLIST_ITEMS, MAX_PREWALK_CONTINUE_NUDGES,
+        PrewalkApprovalPolicy, PrewalkArtifact, PrewalkAutoOutcome, PrewalkConfig,
+        PrewalkHandoffOutcome, PrewalkPhase, PrewalkSubmitOutcome, PrewalkTargetModel,
+        extract_checklist_items,
+    },
+};
+use self::{
+    policy::{
+        build_prewalk_approval_binding, build_prewalk_approval_request, permits_armed_plan_write,
+        verify_prewalk_approval_decision,
+    },
+    types::build_handoff_outcome,
 };
 use crate::{
-    error::MiddlewareError,
-    modes::AgentMode,
-    plan_mode::{MAX_PLAN_CONTENT_BYTES, strip_inline_markdown},
+    error::MiddlewareError, plan_mode::PlanApprovalEpochs, tool_class::classify_tool_invocation,
 };
-
-/// Maximum continuation nudges emitted during a single prewalk plan phase (`CS-37`).
-pub const MAX_PREWALK_CONTINUE_NUDGES: u8 = 2;
-
-/// Maximum checklist items extracted from a prewalk plan artifact (`CS-37`).
-pub const MAX_PREWALK_CHECKLIST_ITEMS: usize = 256;
-
-/// Policy governing `prewalk.auto` task classification and arming.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AutoPrewalkPolicy {
-    /// Auto-prewalk disabled; only explicit `/prewalk` arms a handoff.
-    #[default]
-    Off,
-    /// Classify tasks and emit a suggestion notice without arming automatically.
-    Suggest,
-    /// Arm prewalk automatically when `P(prewalk) >= threshold`.
-    On,
-    /// Escalate to the configured planner model before handing off back to the edit model.
-    Escalate,
-}
-
-/// Approval policy governing transition from a validated prewalk plan artifact to edit handoff.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrewalkApprovalPolicy {
-    /// Fail closed: hold in [`PrewalkPhase::PlanReady`] until explicitly approved by the caller.
-    #[default]
-    RequireValidation,
-    /// `plan-yolo` policy: structurally validate the plan artifact and immediately hand off
-    /// to the edit model without waiting for interactive approval.
-    PlanYoloAutoApprove,
-}
-
-/// Model & reasoning-effort target used for planner and edit phases of prewalk.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrewalkTargetModel {
-    pub model_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_effort: Option<ThinkingEffort>,
-}
-
-impl PrewalkTargetModel {
-    /// Construct a validated [`PrewalkTargetModel`].
-    pub fn new(
-        model_id: impl Into<String>,
-        provider_id: Option<String>,
-        thinking_effort: Option<ThinkingEffort>,
-    ) -> Result<Self, MiddlewareError> {
-        let model_id = model_id.into();
-        let trimmed = model_id.trim();
-        if trimmed.is_empty() {
-            return Err(MiddlewareError::InvalidConstraint(
-                "prewalk target model_id must not be empty".to_owned(),
-            ));
-        }
-        Ok(Self {
-            model_id: trimmed.to_owned(),
-            provider_id: provider_id
-                .map(|prov| prov.trim().to_owned())
-                .filter(|prov| !prov.is_empty()),
-            thinking_effort,
-        })
-    }
-
-    /// Returns `true` when `self` and `other` select the exact same model, provider, and effort.
-    pub fn is_same_selection(&self, other: &Self) -> bool {
-        self.model_id == other.model_id
-            && self.provider_id == other.provider_id
-            && self.thinking_effort == other.thinking_effort
-    }
-}
-
-/// Validated, immutable plan artifact produced at the end of a prewalk read-only planning phase.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrewalkArtifact {
-    pub title: String,
-    pub plan_url: String,
-    pub content: String,
-    pub content_digest: ContentDigest,
-    pub checklist_items: Vec<String>,
-    pub created_at_unix_ms: u64,
-}
-
-impl PrewalkArtifact {
-    /// Validate plan content fail-closed and extract actionable checklist items.
-    ///
-    /// Rejects blank content, content exceeding [`MAX_PLAN_CONTENT_BYTES`], or drafts lacking
-    /// at least one concrete checklist or numbered step.
-    pub fn validate_and_build(
-        supplied_title: Option<&str>,
-        plan_url: impl Into<String>,
-        content: impl Into<String>,
-        created_at_unix_ms: u64,
-    ) -> Result<Self, MiddlewareError> {
-        let plan_url = plan_url.into();
-        let trimmed_url = plan_url.trim();
-        if trimmed_url.is_empty() {
-            return Err(MiddlewareError::InvalidConstraint(
-                "prewalk plan_url must not be empty".to_owned(),
-            ));
-        }
-        let content = content.into();
-        if content.trim().is_empty() {
-            return Err(MiddlewareError::InvalidConstraint(
-                "prewalk plan content must not be empty".to_owned(),
-            ));
-        }
-        if content.len() > MAX_PLAN_CONTENT_BYTES {
-            return Err(MiddlewareError::InvalidConstraint(format!(
-                "prewalk plan content length {} exceeds max {MAX_PLAN_CONTENT_BYTES} bytes",
-                content.len()
-            )));
-        }
-
-        let checklist_items = extract_checklist_items(&content);
-        if checklist_items.is_empty() {
-            return Err(MiddlewareError::InvalidConstraint(
-                "prewalk plan artifact must contain at least one actionable checklist or numbered step"
-                    .to_owned(),
-            ));
-        }
-
-        let title = resolve_artifact_title(supplied_title, &content);
-        let content_digest = ContentDigest::sha256_of(content.as_bytes());
-        Ok(Self {
-            title,
-            plan_url: trimmed_url.to_owned(),
-            content,
-            content_digest,
-            checklist_items,
-            created_at_unix_ms,
-        })
-    }
-}
-
-/// Configuration for [`PrewalkController`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrewalkConfig {
-    pub auto_policy: AutoPrewalkPolicy,
-    pub approval_policy: PrewalkApprovalPolicy,
-    /// Target [`AgentMode`] activated after handoff (defaults to [`AgentMode::Normal`]).
-    pub handoff_mode: AgentMode,
-    /// When `true`, blocks cross-provider handoffs (offline mode safety).
-    pub offline_mode: bool,
-    /// Optional single plan file path permitted for writes during the prewalk planning phase.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_plan_write_path: Option<String>,
-}
-
-impl Default for PrewalkConfig {
-    fn default() -> Self {
-        Self {
-            auto_policy: AutoPrewalkPolicy::Off,
-            approval_policy: PrewalkApprovalPolicy::RequireValidation,
-            handoff_mode: AgentMode::Normal,
-            offline_mode: false,
-            allowed_plan_write_path: None,
-        }
-    }
-}
-
-/// Typed lifecycle state of a one-shot [`PrewalkController`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "snake_case")]
-pub enum PrewalkPhase {
-    #[default]
-    Idle,
-    /// Read-only planning phase armed and waiting for a validated [`PrewalkArtifact`].
-    Armed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        planner_model: Option<PrewalkTargetModel>,
-        edit_target: PrewalkTargetModel,
-        approval_policy: PrewalkApprovalPolicy,
-        armed_at_unix_ms: u64,
-        plan_nudge_sent: bool,
-        continue_nudges_sent: u8,
-    },
-    /// Plan artifact validated and frozen awaiting explicit approval (`RequireValidation`).
-    PlanReady {
-        artifact: PrewalkArtifact,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        planner_model: Option<PrewalkTargetModel>,
-        edit_target: PrewalkTargetModel,
-    },
-    /// One-shot handoff completed; edit model is now active and workspace mutations are permitted.
-    HandedOff {
-        artifact: PrewalkArtifact,
-        active_edit_model: PrewalkTargetModel,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        restore_model: Option<PrewalkTargetModel>,
-        handed_off_at_unix_ms: u64,
-        auto_approved_by_plan_yolo: bool,
-    },
-    /// Prewalk was explicitly disarmed prior to handoff.
-    Disarmed { reason: String },
-}
-
-impl PrewalkPhase {
-    pub const fn phase_name(&self) -> &'static str {
-        match self {
-            Self::Idle => "idle",
-            Self::Armed { .. } => "armed",
-            Self::PlanReady { .. } => "plan_ready",
-            Self::HandedOff { .. } => "handed_off",
-            Self::Disarmed { .. } => "disarmed",
-        }
-    }
-}
-
-/// Outcome of [`PrewalkController::classify_and_maybe_arm`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum PrewalkAutoOutcome {
-    Disabled,
-    Suggested {
-        decision: PrewalkClassificationDecision,
-    },
-    NotArmed {
-        decision: PrewalkClassificationDecision,
-        reason: String,
-    },
-    Armed {
-        decision: PrewalkClassificationDecision,
-        escalated_to_planner: bool,
-    },
-}
-
-/// Outcome of [`PrewalkController::submit_plan_artifact`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum PrewalkSubmitOutcome {
-    AwaitingApproval(PrewalkArtifact),
-    HandedOff(PrewalkHandoffOutcome),
-}
-
-/// Concrete edit-model handoff instructions emitted when Prewalk transitions to implementation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrewalkHandoffOutcome {
-    pub artifact: PrewalkArtifact,
-    pub switch_to_model: PrewalkTargetModel,
-    pub next_mode: AgentMode,
-    pub handoff_prompt: String,
-    pub auto_approved_by_plan_yolo: bool,
-}
 
 #[derive(Debug)]
 struct PrewalkInnerState {
     config: PrewalkConfig,
     phase: PrewalkPhase,
+    next_proposal_seq: u64,
     tool_classes: BTreeMap<String, SchedulingClass>,
 }
 
@@ -314,6 +84,10 @@ impl PrewalkController {
             "patch_file",
             "apply_patch",
             "delete_file",
+            "rename_file",
+            "fs_write",
+            "fs_remove",
+            "fs_rename",
             "write",
             "edit",
         ] {
@@ -329,6 +103,7 @@ impl PrewalkController {
             state: RwLock::new(PrewalkInnerState {
                 config,
                 phase: PrewalkPhase::Idle,
+                next_proposal_seq: 1,
                 tool_classes,
             }),
             classifier: Arc::new(HeuristicPrewalkClassifier::default()),
@@ -362,13 +137,17 @@ impl PrewalkController {
             .map_or_else(|_| PrewalkConfig::default(), |guard| guard.config.clone())
     }
 
-    /// Arm a one-shot prewalk read-only planning phase (`Idle | Disarmed -> Armed`).
+    /// Arm a one-shot prewalk read-only planning phase (`Idle | Disarmed -> Armed`) bound to
+    /// `(session_id, branch_id)`.
     ///
     /// Fails closed if already `HandedOff` (one-shot guarantee; call [`Self::reset_for_new_session`]
     /// for a new task), if already `Armed`/`PlanReady`, if `planner_model` and `edit_target`
-    /// would be a no-op switch, or if `offline_mode` forbids cross-provider switches.
+    /// would be a no-op switch, or if `offline_mode` detects a cross-provider or unknown-provider
+    /// switch.
     pub fn arm(
         &self,
+        session_id: SessionId,
+        branch_id: BranchId,
         planner_model: Option<PrewalkTargetModel>,
         edit_target: PrewalkTargetModel,
         now_unix_ms: u64,
@@ -395,18 +174,27 @@ impl PrewalkController {
                     "prewalk planner and edit target are identical (no-op handoff)".to_owned(),
                 ));
             }
-            if guard.config.offline_mode
-                && planner.provider_id.is_some()
-                && edit_target.provider_id.is_some()
-                && planner.provider_id != edit_target.provider_id
-            {
-                return Err(MiddlewareError::InvalidConstraint(
-                    "offline mode forbids cross-provider prewalk handoff".to_owned(),
-                ));
+            if guard.config.offline_mode {
+                match (&planner.provider_id, &edit_target.provider_id) {
+                    (Some(planner_prov), Some(edit_prov)) if planner_prov == edit_prov => {}
+                    (Some(_), Some(_)) => {
+                        return Err(MiddlewareError::InvalidConstraint(
+                            "offline mode forbids cross-provider prewalk handoff".to_owned(),
+                        ));
+                    }
+                    _ => {
+                        return Err(MiddlewareError::InvalidConstraint(
+                            "offline mode requires explicit matching provider_id on planner and edit target (fail-closed)"
+                                .to_owned(),
+                        ));
+                    }
+                }
             }
         }
         let approval_policy = guard.config.approval_policy;
         guard.phase = PrewalkPhase::Armed {
+            session_id,
+            branch_id,
             planner_model,
             edit_target,
             approval_policy,
@@ -418,9 +206,11 @@ impl PrewalkController {
     }
 
     /// Classify a user task and, under [`AutoPrewalkPolicy::On`] or [`AutoPrewalkPolicy::Escalate`],
-    /// arm prewalk automatically when `decision.should_arm` is `true`.
+    /// arm prewalk automatically for `(session_id, branch_id)` when `decision.should_arm` is `true`.
     pub async fn classify_and_maybe_arm(
         &self,
+        session_id: SessionId,
+        branch_id: BranchId,
         input: &PrewalkClassificationInput,
         planner_model: Option<PrewalkTargetModel>,
         edit_target: PrewalkTargetModel,
@@ -447,7 +237,13 @@ impl PrewalkController {
         }
 
         let escalated_to_planner = policy == AutoPrewalkPolicy::Escalate && planner_model.is_some();
-        self.arm(planner_model, edit_target, now_unix_ms)?;
+        self.arm(
+            session_id,
+            branch_id,
+            planner_model,
+            edit_target,
+            now_unix_ms,
+        )?;
         Ok(PrewalkAutoOutcome::Armed {
             decision,
             escalated_to_planner,
@@ -483,11 +279,13 @@ impl PrewalkController {
         None
     }
 
-    /// Validate and submit the plan artifact produced during the read-only phase.
+    /// Validate and submit the plan artifact produced during the read-only phase using default
+    /// initial approval epochs.
     ///
     /// - Under [`PrewalkApprovalPolicy::PlanYoloAutoApprove`]: validates the artifact and
     ///   immediately transitions `Armed -> HandedOff`, returning [`PrewalkSubmitOutcome::HandedOff`].
-    /// - Under [`PrewalkApprovalPolicy::RequireValidation`]: transitions `Armed -> PlanReady`
+    /// - Under [`PrewalkApprovalPolicy::RequireValidation`]: transitions `Armed -> PlanReady`,
+    ///   binding the artifact's [`ContentDigest`] into an R16 [`oms_contracts::AuthorizationBinding`],
     ///   and returns [`PrewalkSubmitOutcome::AwaitingApproval`].
     pub fn submit_plan_artifact(
         &self,
@@ -496,6 +294,27 @@ impl PrewalkController {
         content: impl Into<String>,
         now_unix_ms: u64,
     ) -> Result<PrewalkSubmitOutcome, MiddlewareError> {
+        self.submit_plan_artifact_with_epochs(
+            supplied_title,
+            plan_url,
+            content,
+            now_unix_ms,
+            PlanApprovalEpochs::default(),
+            LogicalCallId::initial(),
+        )
+    }
+
+    /// Validate and submit a plan artifact while pinning explicit R16 [`PlanApprovalEpochs`] and
+    /// [`LogicalCallId`] into the pending [`oms_contracts::AuthorizationBinding`].
+    pub fn submit_plan_artifact_with_epochs(
+        &self,
+        supplied_title: Option<&str>,
+        plan_url: impl Into<String>,
+        content: impl Into<String>,
+        now_unix_ms: u64,
+        epochs: PlanApprovalEpochs,
+        logical_call_id: LogicalCallId,
+    ) -> Result<PrewalkSubmitOutcome, MiddlewareError> {
         let artifact =
             PrewalkArtifact::validate_and_build(supplied_title, plan_url, content, now_unix_ms)?;
         let mut guard = self
@@ -503,6 +322,8 @@ impl PrewalkController {
             .write()
             .map_err(|_| MiddlewareError::InvalidConstraint("prewalk lock poisoned".into()))?;
         let PrewalkPhase::Armed {
+            session_id,
+            branch_id,
             planner_model,
             edit_target,
             approval_policy,
@@ -526,6 +347,8 @@ impl PrewalkController {
                     true,
                 );
                 guard.phase = PrewalkPhase::HandedOff {
+                    session_id,
+                    branch_id,
                     artifact,
                     active_edit_model: edit_target,
                     restore_model: planner_model,
@@ -535,8 +358,31 @@ impl PrewalkController {
                 Ok(PrewalkSubmitOutcome::HandedOff(handoff))
             }
             PrewalkApprovalPolicy::RequireValidation => {
+                let seq = guard.next_proposal_seq;
+                guard.next_proposal_seq = guard.next_proposal_seq.saturating_add(1);
+                let digest_prefix = artifact
+                    .content_digest
+                    .as_hex()
+                    .get(..12)
+                    .unwrap_or(artifact.content_digest.as_hex());
+                let proposal_id = format!(
+                    "prewalk-proposal-{}-{seq}-{digest_prefix}",
+                    session_id.as_u64()
+                );
+                let expected_binding = build_prewalk_approval_binding(
+                    self.module_identity.artifact_digest.clone(),
+                    &artifact,
+                    session_id,
+                    branch_id,
+                    logical_call_id,
+                    epochs,
+                );
                 guard.phase = PrewalkPhase::PlanReady {
+                    session_id,
+                    branch_id,
+                    proposal_id,
                     artifact: artifact.clone(),
+                    expected_binding,
                     planner_model,
                     edit_target,
                 };
@@ -545,10 +391,39 @@ impl PrewalkController {
         }
     }
 
-    /// Explicitly approve a validated plan in [`PrewalkPhase::PlanReady`] and execute the
-    /// one-shot handoff to the edit model (`PlanReady -> HandedOff`).
+    /// Construct the R16 [`ApprovalRequest`] for the frozen plan in [`PrewalkPhase::PlanReady`].
+    ///
+    /// Returns `None` outside [`PrewalkPhase::PlanReady`].
+    pub fn pending_approval_request(&self) -> Option<ApprovalRequest> {
+        let guard = self.state.read().ok()?;
+        let PrewalkPhase::PlanReady {
+            session_id,
+            proposal_id,
+            artifact,
+            expected_binding,
+            ..
+        } = &guard.phase
+        else {
+            return None;
+        };
+        Some(build_prewalk_approval_request(
+            proposal_id,
+            artifact,
+            *session_id,
+            expected_binding,
+        ))
+    }
+
+    /// Explicitly approve a validated plan in [`PrewalkPhase::PlanReady`] strictly from a verified
+    /// plan [`ContentDigest`] and R16 [`ApprovalDecision`] (`PlanReady -> HandedOff`).
+    ///
+    /// Prevents TOCTOU approval of modified plans and rejects stale security epochs, forged
+    /// bindings, cross-session scopes, and denials fail-closed.
     pub fn approve_handoff(
         &self,
+        expected_digest: &ContentDigest,
+        decision: &ApprovalDecision,
+        live_epochs: PlanApprovalEpochs,
         now_unix_ms: u64,
     ) -> Result<PrewalkHandoffOutcome, MiddlewareError> {
         let mut guard = self
@@ -556,9 +431,13 @@ impl PrewalkController {
             .write()
             .map_err(|_| MiddlewareError::InvalidConstraint("prewalk lock poisoned".into()))?;
         let PrewalkPhase::PlanReady {
+            session_id,
+            branch_id,
             artifact,
+            expected_binding,
             planner_model,
             edit_target,
+            ..
         } = guard.phase.clone()
         else {
             return Err(MiddlewareError::InvalidLifecycleTransition {
@@ -569,6 +448,16 @@ impl PrewalkController {
             });
         };
 
+        verify_prewalk_approval_decision(
+            expected_digest,
+            &artifact,
+            &expected_binding,
+            session_id,
+            branch_id,
+            decision,
+            live_epochs,
+        )?;
+
         let handoff = build_handoff_outcome(
             artifact.clone(),
             edit_target.clone(),
@@ -576,6 +465,127 @@ impl PrewalkController {
             false,
         );
         guard.phase = PrewalkPhase::HandedOff {
+            session_id,
+            branch_id,
+            artifact,
+            active_edit_model: edit_target,
+            restore_model: planner_model,
+            handed_off_at_unix_ms: now_unix_ms,
+            auto_approved_by_plan_yolo: false,
+        };
+        Ok(handoff)
+    }
+
+    /// Request interactive user approval strictly over an R16 [`TrustedApprovalChannel`].
+    ///
+    /// Releases the internal state lock before awaiting `channel.request_approval(...)` and
+    /// re-verifies that the pending `proposal_id` and plan [`ContentDigest`] have not changed
+    /// before committing the handoff (TOCTOU-free).
+    pub async fn review_handoff_via_trusted_channel(
+        &self,
+        channel: &dyn TrustedApprovalChannel,
+        live_epochs: PlanApprovalEpochs,
+        now_unix_ms: u64,
+    ) -> Result<PrewalkHandoffOutcome, MiddlewareError> {
+        let (proposal_id, expected_digest, approval_request) = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| MiddlewareError::InvalidConstraint("prewalk lock poisoned".into()))?;
+            let PrewalkPhase::PlanReady {
+                session_id,
+                proposal_id,
+                artifact,
+                expected_binding,
+                ..
+            } = &guard.phase
+            else {
+                return Err(MiddlewareError::InvalidLifecycleTransition {
+                    component: "prewalk",
+                    from: guard.phase.phase_name().to_owned(),
+                    action: "review_handoff_via_trusted_channel".to_owned(),
+                    reason: "trusted handoff review requires `plan_ready` phase".to_owned(),
+                });
+            };
+            let request = build_prewalk_approval_request(
+                proposal_id,
+                artifact,
+                *session_id,
+                expected_binding,
+            );
+            (
+                proposal_id.clone(),
+                artifact.content_digest.clone(),
+                request,
+            )
+        };
+
+        let decision = channel
+            .request_approval(approval_request)
+            .await
+            .map_err(|err| MiddlewareError::PlanApprovalRejected {
+                reason: format!("trusted approval channel error: {err}"),
+            })?;
+
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| MiddlewareError::InvalidConstraint("prewalk lock poisoned".into()))?;
+        let PrewalkPhase::PlanReady {
+            session_id,
+            branch_id,
+            proposal_id: current_proposal_id,
+            artifact,
+            expected_binding,
+            planner_model,
+            edit_target,
+        } = guard.phase.clone()
+        else {
+            return Err(MiddlewareError::PlanApprovalRejected {
+                reason: format!(
+                    "pending prewalk plan changed while awaiting trusted review (current phase: `{}`)",
+                    guard.phase.phase_name()
+                ),
+            });
+        };
+        if current_proposal_id != proposal_id {
+            return Err(MiddlewareError::PlanApprovalRejected {
+                reason:
+                    "pending prewalk proposal changed while awaiting trusted review (TOCTOU rejected)"
+                        .to_owned(),
+            });
+        }
+
+        if let ApprovalDecision::Denied {
+            hard_denial: true,
+            ref reason,
+            ..
+        } = decision
+        {
+            guard.phase = PrewalkPhase::Disarmed {
+                reason: reason.clone(),
+            };
+        }
+
+        verify_prewalk_approval_decision(
+            &expected_digest,
+            &artifact,
+            &expected_binding,
+            session_id,
+            branch_id,
+            &decision,
+            live_epochs,
+        )?;
+
+        let handoff = build_handoff_outcome(
+            artifact.clone(),
+            edit_target.clone(),
+            guard.config.handoff_mode,
+            false,
+        );
+        guard.phase = PrewalkPhase::HandedOff {
+            session_id,
+            branch_id,
             artifact,
             active_edit_model: edit_target,
             restore_model: planner_model,
@@ -622,7 +632,7 @@ impl Middleware for PrewalkController {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<MiddlewareProposal, SdkError> {
-        let (phase_name, restricted, class, allowed_plan_path) = {
+        let (phase_name, restricted, armed_scope, class, allowed_plan_path) = {
             let guard = self
                 .state
                 .read()
@@ -631,10 +641,19 @@ impl Middleware for PrewalkController {
                 guard.phase,
                 PrewalkPhase::Armed { .. } | PrewalkPhase::PlanReady { .. }
             );
-            let class = classify_tool_for_prewalk(&guard.tool_classes, invocation);
+            let armed_scope = match &guard.phase {
+                PrewalkPhase::Armed {
+                    session_id,
+                    branch_id,
+                    ..
+                } => Some((*session_id, *branch_id)),
+                _ => None,
+            };
+            let class = classify_tool_invocation(&guard.tool_classes, invocation);
             (
                 guard.phase.phase_name(),
                 restricted,
+                armed_scope,
                 class,
                 guard.config.allowed_plan_write_path.clone(),
             )
@@ -644,15 +663,20 @@ impl Middleware for PrewalkController {
             return Ok(MiddlewareProposal::AllowUnchanged);
         }
 
-        // Optional exact-path plan artifact exception while in `armed` (never in frozen `plan_ready`).
-        if phase_name == "armed" && class == SchedulingClass::Write {
-            if let Some(allowed) = allowed_plan_path {
-                let requested_paths =
-                    crate::path_extract::extract_paths_from_json(&invocation.arguments_json);
-                if requested_paths.len() == 1
-                    && requested_paths.first().is_some_and(|path| path == &allowed)
-                {
-                    return Ok(MiddlewareProposal::AllowUnchanged);
+        // Strict confined plan artifact exception while in `armed` (never in frozen `plan_ready`).
+        if let (Some((armed_session, armed_branch)), SchedulingClass::Write, Some(allowed)) =
+            (armed_scope, class, allowed_plan_path)
+        {
+            match permits_armed_plan_write(&allowed, armed_session, armed_branch, invocation) {
+                Ok(()) => return Ok(MiddlewareProposal::AllowUnchanged),
+                Err(err) => {
+                    return Ok(MiddlewareProposal::DenyEffect {
+                        reason: format!(
+                            "Prewalk ({phase_name}) denied Write tool `{}`: {err}",
+                            invocation.tool_id
+                        ),
+                        hard_denial: true,
+                    });
                 }
             }
         }
@@ -669,20 +693,30 @@ impl Middleware for PrewalkController {
 
     async fn contribute_prompt(
         &self,
-        _session_id: SessionId,
-        _branch_id: BranchId,
+        session_id: SessionId,
+        branch_id: BranchId,
         scope: &ExecutionContextScope,
     ) -> Result<Vec<PromptContribution>, SdkError> {
         let phase = self.phase();
         let (suffix, text) = match phase {
-            PrewalkPhase::Armed { edit_target, .. } => (
+            PrewalkPhase::Armed {
+                session_id: bound_session,
+                branch_id: bound_branch,
+                edit_target,
+                ..
+            } if bound_session == session_id && bound_branch == branch_id => (
                 "armed",
                 format!(
                     "Prewalk read-only planning phase active. Inspect files read-only and produce a structured plan checklist before handing off to edit model `{}`.",
                     edit_target.model_id
                 ),
             ),
-            PrewalkPhase::PlanReady { artifact, .. } => (
+            PrewalkPhase::PlanReady {
+                session_id: bound_session,
+                branch_id: bound_branch,
+                artifact,
+                ..
+            } if bound_session == session_id && bound_branch == branch_id => (
                 "plan-ready",
                 format!(
                     "Prewalk plan `{}` ({}, {} checklist items) is ready and frozen awaiting handoff approval.",
@@ -692,10 +726,12 @@ impl Middleware for PrewalkController {
                 ),
             ),
             PrewalkPhase::HandedOff {
+                session_id: bound_session,
+                branch_id: bound_branch,
                 artifact,
                 active_edit_model,
                 ..
-            } => (
+            } if bound_session == session_id && bound_branch == branch_id => (
                 "handed-off",
                 format!(
                     "Prewalk handoff active on edit model `{}`. Execute approved plan `{}` ({}, {} checklist items).",
@@ -705,7 +741,7 @@ impl Middleware for PrewalkController {
                     artifact.checklist_items.len()
                 ),
             ),
-            PrewalkPhase::Idle | PrewalkPhase::Disarmed { .. } => return Ok(Vec::new()),
+            _ => return Ok(Vec::new()),
         };
 
         let digest = ContentDigest::sha256_of(text.as_bytes());
@@ -724,156 +760,4 @@ impl Middleware for PrewalkController {
             provenance: format!("prewalk_controller:{suffix}"),
         }])
     }
-}
-
-/// Extract actionable Markdown checklist items (`- [ ] ...`, `* [x] ...`, or `1. ...`) from plan text.
-pub fn extract_checklist_items(markdown: &str) -> Vec<String> {
-    let mut items = Vec::new();
-    let mut in_fence = false;
-
-    for raw_line in markdown.lines() {
-        if items.len() >= MAX_PREWALK_CHECKLIST_ITEMS {
-            break;
-        }
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-
-        let extracted = trimmed
-            .strip_prefix("- [ ] ")
-            .or_else(|| trimmed.strip_prefix("- [x] "))
-            .or_else(|| trimmed.strip_prefix("- [X] "))
-            .or_else(|| trimmed.strip_prefix("* [ ] "))
-            .or_else(|| trimmed.strip_prefix("* [x] "))
-            .or_else(|| trimmed.strip_prefix("* [X] "))
-            .or_else(|| strip_numbered_list_prefix(trimmed));
-
-        if let Some(body) = extracted {
-            let clean = strip_inline_markdown(body);
-            if !clean.is_empty() {
-                items.push(clean);
-            }
-        }
-    }
-
-    items
-}
-
-fn strip_numbered_list_prefix(line: &str) -> Option<&str> {
-    let digit_end = line.bytes().take_while(u8::is_ascii_digit).count();
-    if digit_end == 0 {
-        return None;
-    }
-    let rest = line.get(digit_end..)?;
-    let after_dot = rest
-        .strip_prefix(". ")
-        .or_else(|| rest.strip_prefix(") "))?;
-    Some(after_dot)
-}
-
-fn resolve_artifact_title(supplied: Option<&str>, content: &str) -> String {
-    if let Some(raw) = supplied {
-        let clean = strip_inline_markdown(raw);
-        if !clean.is_empty() {
-            return clean;
-        }
-    }
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some(heading) = trimmed.strip_prefix("# ") {
-            let clean = strip_inline_markdown(heading);
-            if !clean.is_empty() {
-                return clean;
-            }
-        }
-    }
-    "Prewalk Plan".to_owned()
-}
-
-fn build_handoff_outcome(
-    artifact: PrewalkArtifact,
-    switch_to_model: PrewalkTargetModel,
-    next_mode: AgentMode,
-    auto_approved_by_plan_yolo: bool,
-) -> PrewalkHandoffOutcome {
-    let policy_label = if auto_approved_by_plan_yolo {
-        "Plan-yolo auto-approved"
-    } else {
-        "Prewalk approved"
-    };
-    let handoff_prompt = format!(
-        "{policy_label} plan `{}` ({}) with {} checklist step(s). Switch to `{}` and implement the plan cleanly.",
-        artifact.title,
-        artifact.plan_url,
-        artifact.checklist_items.len(),
-        switch_to_model.model_id
-    );
-    PrewalkHandoffOutcome {
-        artifact,
-        switch_to_model,
-        next_mode,
-        handoff_prompt,
-        auto_approved_by_plan_yolo,
-    }
-}
-
-fn classify_tool_for_prewalk(
-    tool_classes: &BTreeMap<String, SchedulingClass>,
-    invocation: &ToolInvocation,
-) -> SchedulingClass {
-    let mut class = if let Some(&registered) = tool_classes.get(&invocation.tool_id) {
-        registered
-    } else if invocation.granted_capabilities.is_empty() {
-        SchedulingClass::Exec
-    } else {
-        SchedulingClass::Read
-    };
-
-    for capability in &invocation.granted_capabilities {
-        let cap_class = capability_class(capability);
-        if rank(cap_class) > rank(class) {
-            class = cap_class;
-        }
-    }
-    class
-}
-
-const fn rank(class: SchedulingClass) -> u8 {
-    match class {
-        SchedulingClass::Read => 0,
-        SchedulingClass::Write => 1,
-        SchedulingClass::Exec => 2,
-    }
-}
-
-fn capability_class(root: &CapabilitySpec) -> SchedulingClass {
-    let mut class = SchedulingClass::Read;
-    let mut pending = vec![root];
-    while let Some(cap) = pending.pop() {
-        match cap {
-            CapabilitySpec::FsRead { .. }
-            | CapabilitySpec::SessionRead { .. }
-            | CapabilitySpec::ArtifactRead { .. } => {}
-            CapabilitySpec::FsWrite { .. } | CapabilitySpec::SessionAppend { .. } => {
-                if rank(SchedulingClass::Write) > rank(class) {
-                    class = SchedulingClass::Write;
-                }
-            }
-            CapabilitySpec::ProcessSpawn { .. }
-            | CapabilitySpec::NetworkConnect { .. }
-            | CapabilitySpec::SecretUse { .. } => return SchedulingClass::Exec,
-            CapabilitySpec::Delegate { delegatable, .. } => {
-                if delegatable.is_empty() {
-                    return SchedulingClass::Exec;
-                }
-                pending.extend(delegatable);
-            }
-        }
-    }
-    class
 }

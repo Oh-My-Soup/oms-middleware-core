@@ -108,6 +108,35 @@ impl TtsrGlobMatcher {
 }
 
 fn expand_braces(pattern: &str) -> Result<Vec<String>, MiddlewareError> {
+    // Reject nested `{a,{b,c}}`, unmatched `}`, and unterminated `{` fail-closed.
+    let mut brace_depth: usize = 0;
+    for ch in pattern.chars() {
+        match ch {
+            '{' => {
+                if brace_depth > 0 {
+                    return Err(MiddlewareError::InvalidConstraint(format!(
+                        "nested `{{...}}` braces are not supported in glob pattern `{pattern}`"
+                    )));
+                }
+                brace_depth = 1;
+            }
+            '}' => {
+                if brace_depth == 0 {
+                    return Err(MiddlewareError::InvalidConstraint(format!(
+                        "unmatched `}}` in glob pattern `{pattern}`"
+                    )));
+                }
+                brace_depth = 0;
+            }
+            _ => {}
+        }
+    }
+    if brace_depth != 0 {
+        return Err(MiddlewareError::InvalidConstraint(format!(
+            "unterminated `{{` in glob pattern `{pattern}`"
+        )));
+    }
+
     let mut current = vec![pattern.to_owned()];
     while let Some(pos) = current.iter().position(|item| item.contains('{')) {
         let item = current.remove(pos);
@@ -124,6 +153,11 @@ fn expand_braces(pattern: &str) -> Result<Vec<String>, MiddlewareError> {
         let close = after_open.saturating_add(rel_close);
         let prefix = item.get(..open).unwrap_or("");
         let body = item.get(after_open..close).unwrap_or("");
+        if body.contains('{') {
+            return Err(MiddlewareError::InvalidConstraint(format!(
+                "nested `{{...}}` braces are not supported in glob pattern `{pattern}`"
+            )));
+        }
         let suffix = item.get(close.saturating_add(1)..).unwrap_or("");
         let options: Vec<&str> = body.split(',').collect();
         if current.len().saturating_add(options.len()) > MAX_GLOB_ALTERNATIVES {

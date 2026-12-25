@@ -1,7 +1,7 @@
 //! Explicit `/shake [elide|images|thinking]` execution engine with stale-read superseding,
 //! useless-result pruning, and deterministic [`ShakeDelta`] accounting.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, ContentDigest, MessageRole, ProjectionConstraints, SpanRange,
@@ -77,17 +77,24 @@ impl ShakeCompaction {
         let tokens_before = estimate_transcript_tokens(messages);
         let bytes_before = estimate_transcript_bytes(messages);
 
-        // Pass 1: Lossless stale-read superseding & useless-result pruning (preserves atomic call pairing).
-        let superseded = detect_superseded_reads(messages, protected_entries, &req.protected_tools);
-        let superseded_ids: BTreeSet<u64> = superseded.keys().copied().collect();
+        // Pass 1: Lossless stale-read superseding & useless-result pruning (block-granular,
+        // preserving atomic call pairing and honoring `protect_recent_entries`).
+        let tail_protected = recent_tail_entry_ids(messages, req.protect_recent_entries);
+        let mut pass1_protected = protected_entries.clone();
+        pass1_protected.extend(tail_protected.iter().copied());
+
+        let superseded = detect_superseded_reads(messages, &pass1_protected, &req.protected_tools);
+        let superseded_keys: BTreeSet<(u64, usize)> = superseded.keys().copied().collect();
         let useless = detect_useless_results(
             messages,
-            protected_entries,
+            &pass1_protected,
             &req.protected_tools,
-            &superseded_ids,
+            &superseded_keys,
         );
 
         let mut working: Vec<CanonicalMessage> = Vec::with_capacity(messages.len());
+        let mut adjusted_entry_costs: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut elided_in_pass1: BTreeSet<u64> = BTreeSet::new();
         let mut edits: Vec<ShakeEdit> = Vec::new();
         let mut items_elided = 0usize;
         let mut superseded_reads_elided = 0usize;
@@ -95,59 +102,104 @@ impl ShakeCompaction {
         let mut tool_results_trimmed = 0usize;
 
         for msg in messages {
-            if let Some(sup_match) = superseded.get(&msg.entry_id) {
-                let notice = format!(
-                    "{SUPERSEDED_READ_NOTICE} (`{}` updated at entry {})",
-                    sup_match.path, sup_match.superseded_by_entry_id
-                );
-                let replaced = replace_tool_results_with_notice(msg, &notice);
-                let before_tok = estimate_message_cost(msg);
-                let after_tok = estimate_message_cost(&replaced);
-                let before_b = estimate_message_bytes(msg);
-                let after_b = estimate_message_bytes(&replaced);
-                if after_b < before_b || after_tok < before_tok {
-                    items_elided = items_elided.saturating_add(1);
-                    superseded_reads_elided = superseded_reads_elided.saturating_add(1);
-                    edits.push(ShakeEdit::SupersededRead {
-                        entry_id: msg.entry_id,
-                        path: sup_match.path.clone(),
-                        superseded_by_entry_id: sup_match.superseded_by_entry_id,
-                        tokens_saved: before_tok.saturating_sub(after_tok),
-                        bytes_saved: before_b.saturating_sub(after_b),
-                    });
-                    working.push(replaced);
-                    continue;
+            let orig_est = estimate_message_cost(msg);
+            let mut current = msg.clone();
+            let mut blocks_elided_in_msg = 0usize;
+            let total_blocks = msg.content.len();
+
+            for block_idx in 0..total_blocks {
+                let key = (msg.entry_id, block_idx);
+                if let Some(sup_match) = superseded.get(&key) {
+                    let notice = format!(
+                        "{SUPERSEDED_READ_NOTICE} (`{}` updated at entry {})",
+                        sup_match.path, sup_match.superseded_by_entry_id
+                    );
+                    if let Some(replaced) =
+                        replace_single_tool_result_with_notice(&current, block_idx, &notice)
+                    {
+                        let before_tok = estimate_message_cost(&current);
+                        let after_tok = estimate_message_cost(&replaced);
+                        let before_b = estimate_message_bytes(&current);
+                        let after_b = estimate_message_bytes(&replaced);
+                        if after_b < before_b || after_tok < before_tok {
+                            items_elided = items_elided.saturating_add(1);
+                            superseded_reads_elided = superseded_reads_elided.saturating_add(1);
+                            blocks_elided_in_msg = blocks_elided_in_msg.saturating_add(1);
+                            edits.push(ShakeEdit::SupersededRead {
+                                entry_id: msg.entry_id,
+                                path: sup_match.path.clone(),
+                                superseded_by_entry_id: sup_match.superseded_by_entry_id,
+                                tokens_saved: before_tok.saturating_sub(after_tok),
+                                bytes_saved: before_b.saturating_sub(after_b),
+                            });
+                            current = replaced;
+                        }
+                    }
+                } else if let Some(useless_match) = useless.get(&key) {
+                    if let Some(replaced) = replace_single_tool_result_with_notice(
+                        &current,
+                        block_idx,
+                        USELESS_RESULT_NOTICE,
+                    ) {
+                        let before_tok = estimate_message_cost(&current);
+                        let after_tok = estimate_message_cost(&replaced);
+                        let before_b = estimate_message_bytes(&current);
+                        let after_b = estimate_message_bytes(&replaced);
+                        if after_b < before_b || after_tok < before_tok {
+                            items_elided = items_elided.saturating_add(1);
+                            useless_results_pruned = useless_results_pruned.saturating_add(1);
+                            blocks_elided_in_msg = blocks_elided_in_msg.saturating_add(1);
+                            edits.push(ShakeEdit::UselessResultPruned {
+                                entry_id: msg.entry_id,
+                                tool_name: useless_match.tool_name.clone(),
+                                reason: useless_match.reason.clone(),
+                                tokens_saved: before_tok.saturating_sub(after_tok),
+                                bytes_saved: before_b.saturating_sub(after_b),
+                            });
+                            current = replaced;
+                        }
+                    }
                 }
             }
 
-            if let Some(useless_match) = useless.get(&msg.entry_id) {
-                let replaced = replace_tool_results_with_notice(msg, USELESS_RESULT_NOTICE);
-                let before_tok = estimate_message_cost(msg);
-                let after_tok = estimate_message_cost(&replaced);
-                let before_b = estimate_message_bytes(msg);
-                let after_b = estimate_message_bytes(&replaced);
-                if after_b < before_b || after_tok < before_tok {
-                    items_elided = items_elided.saturating_add(1);
-                    useless_results_pruned = useless_results_pruned.saturating_add(1);
-                    edits.push(ShakeEdit::UselessResultPruned {
-                        entry_id: msg.entry_id,
-                        tool_name: useless_match.tool_name.clone(),
-                        reason: useless_match.reason.clone(),
-                        tokens_saved: before_tok.saturating_sub(after_tok),
-                        bytes_saved: before_b.saturating_sub(after_b),
-                    });
-                    working.push(replaced);
-                    continue;
+            if blocks_elided_in_msg == 0 {
+                if let Some(&cost) = req.entry_costs.get(&msg.entry_id) {
+                    adjusted_entry_costs.insert(msg.entry_id, cost);
+                }
+            } else {
+                elided_in_pass1.insert(msg.entry_id);
+                if blocks_elided_in_msg < total_blocks {
+                    if let Some(&orig_cost) = req.entry_costs.get(&msg.entry_id) {
+                        let after_est = estimate_message_cost(&current);
+                        let scaled = u64::try_from(
+                            (u128::from(orig_cost) * u128::from(after_est))
+                                .div_ceil(u128::from(orig_est.max(1))),
+                        )
+                        .unwrap_or(after_est)
+                        .min(orig_cost);
+                        adjusted_entry_costs.insert(msg.entry_id, scaled);
+                    }
                 }
             }
 
-            working.push(msg.clone());
+            working.push(current);
         }
 
         // Pass 2A: Budgeted elide mode -> delegate remaining pressure to Verus-verified 4-stage planner.
         if let Some(context_limit) = req.context_limit {
-            let after_pass1_tokens = estimate_transcript_tokens(&working);
-            if !fits_hysteresis_budget(after_pass1_tokens, context_limit) {
+            let after_pass1_actual_tokens = estimate_transcript_tokens(&working);
+            let after_pass1_planned_tokens = working
+                .iter()
+                .map(|msg| {
+                    adjusted_entry_costs
+                        .get(&msg.entry_id)
+                        .copied()
+                        .unwrap_or_else(|| estimate_message_cost(msg))
+                })
+                .fold(0u64, u64::saturating_add);
+            if !fits_hysteresis_budget(after_pass1_planned_tokens, context_limit)
+                || !fits_hysteresis_budget(after_pass1_actual_tokens, context_limit)
+            {
                 let mut effective_constraints = req.constraints.clone();
                 // Protect the newest active tail if it fits within budget; otherwise fall back to caller constraints.
                 let tail_constraints = with_recent_tail_protection(
@@ -160,7 +212,7 @@ impl ShakeCompaction {
                     current_revision: req.current_revision,
                     context_limit,
                     constraints: tail_constraints,
-                    entry_costs: req.entry_costs.clone(),
+                    entry_costs: adjusted_entry_costs.clone(),
                     dead_weight_entry_ids: req.dead_weight_entry_ids.clone(),
                 };
                 let overlay = match self.plan(&working, &shake_req_tail) {
@@ -174,7 +226,7 @@ impl ShakeCompaction {
                             current_revision: req.current_revision,
                             context_limit,
                             constraints: effective_constraints,
-                            entry_costs: req.entry_costs.clone(),
+                            entry_costs: adjusted_entry_costs.clone(),
                             dead_weight_entry_ids: req.dead_weight_entry_ids.clone(),
                         };
                         self.plan(&working, &fallback_req)?
@@ -232,11 +284,11 @@ impl ShakeCompaction {
             let mut trimmed_working = Vec::with_capacity(working.len());
             for msg in &working {
                 let eid = msg.entry_id;
-                let is_protected =
-                    protected_entries.contains(&eid) || tail_protected.contains(&eid);
+                let is_protected = protected_entries.contains(&eid)
+                    || tail_protected.contains(&eid)
+                    || contains_protected_tool_result(msg, &req.protected_tools);
                 if !is_protected
-                    && !superseded_ids.contains(&eid)
-                    && !useless.contains_key(&eid)
+                    && !elided_in_pass1.contains(&eid)
                     && has_structurally_trimmable_content(
                         msg,
                         self.config.structural_head_chars,
@@ -371,32 +423,55 @@ fn with_recent_tail_protection(
     augmented
 }
 
-fn replace_tool_results_with_notice(msg: &CanonicalMessage, notice: &str) -> CanonicalMessage {
-    let mut cloned = msg.clone();
-    for block in &mut cloned.content {
-        if let ContentBlock::ToolResult(res) = block {
-            if let ToolOutcome::Completed { output } = &mut res.outcome {
-                let retained_images: Vec<ContentBlock> = output
-                    .content_blocks
-                    .iter()
-                    .filter(|cb| matches!(cb, ContentBlock::ImageRef { .. }))
-                    .cloned()
-                    .collect();
-                let mut next_blocks = Vec::with_capacity(retained_images.len().saturating_add(1));
-                next_blocks.push(ContentBlock::Text {
-                    text: notice.to_owned(),
-                });
-                next_blocks.extend(retained_images);
-                *output = ToolOutput {
-                    content_blocks: next_blocks,
-                    details_json: serde_json::Value::Null,
-                    is_error: false,
-                    artifacts: Vec::new(),
-                };
-            }
-        }
+fn contains_protected_tool_result(
+    msg: &CanonicalMessage,
+    protected_tools: &BTreeSet<String>,
+) -> bool {
+    if protected_tools.is_empty() {
+        return false;
     }
-    cloned
+    msg.content.iter().any(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult(res) if protected_tools.contains(&res.tool_name)
+        )
+    })
+}
+
+fn replace_single_tool_result_with_notice(
+    msg: &CanonicalMessage,
+    target_block_idx: usize,
+    notice: &str,
+) -> Option<CanonicalMessage> {
+    let mut cloned = msg.clone();
+    let block = cloned.content.get_mut(target_block_idx)?;
+    let ContentBlock::ToolResult(res) = block else {
+        return None;
+    };
+    let ToolOutcome::Completed { output } = &mut res.outcome else {
+        return None;
+    };
+    if output.is_error {
+        return None;
+    }
+    let retained_images: Vec<ContentBlock> = output
+        .content_blocks
+        .iter()
+        .filter(|cb| matches!(cb, ContentBlock::ImageRef { .. }))
+        .cloned()
+        .collect();
+    let mut next_blocks = Vec::with_capacity(retained_images.len().saturating_add(1));
+    next_blocks.push(ContentBlock::Text {
+        text: notice.to_owned(),
+    });
+    next_blocks.extend(retained_images);
+    *output = ToolOutput {
+        content_blocks: next_blocks,
+        details_json: serde_json::Value::Null,
+        is_error: false,
+        artifacts: Vec::new(),
+    };
+    Some(cloned)
 }
 
 fn run_shake_images(

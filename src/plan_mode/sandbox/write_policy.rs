@@ -6,7 +6,7 @@ use oms_contracts::{CapabilitySpec, RelativeResourcePath, ResourceHandleId};
 use crate::error::MiddlewareError;
 
 /// Standard JSON argument keys carrying a filesystem target path.
-pub(super) const PATH_ARG_KEYS: &[&str] = &["path", "file_path", "target_path", "plan_path"];
+pub(crate) const PATH_ARG_KEYS: &[&str] = &["path", "file_path", "target_path", "plan_path"];
 
 /// Destructive verb tokens denied in any segment of a Write tool identifier or `op` value.
 const DESTRUCTIVE_TOKENS: &[&str] = &[
@@ -92,7 +92,7 @@ const UNAMBIGUOUS_DESTRUCTIVE_SUBSTRINGS: &[&str] = &[
 
 /// Returns `true` if `tool_id` contains any destructive verb token across separator boundaries
 /// (`/`, `:`, `.`, `_`, `-`, whitespace, `@`, `#`) or `camelCase`/`PascalCase` word boundaries.
-pub(super) fn is_destructive_tool_id(tool_id: &str) -> bool {
+pub(crate) fn is_destructive_tool_id(tool_id: &str) -> bool {
     tokenize_identifier(tool_id).iter().any(|token| {
         DESTRUCTIVE_TOKENS.contains(&token.as_str())
             || UNAMBIGUOUS_DESTRUCTIVE_SUBSTRINGS
@@ -134,7 +134,7 @@ fn tokenize_identifier(raw: &str) -> Vec<String> {
 
 /// Validate top-level write arguments fail-closed against forbidden keys, strict key allowlist,
 /// scalar payload types, and permitted `op` values.
-pub(super) fn validate_write_arguments(
+pub(crate) fn validate_write_arguments(
     args_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), MiddlewareError> {
     for forbidden_key in FORBIDDEN_WRITE_ARG_KEYS {
@@ -282,7 +282,7 @@ pub(super) fn verify_granted_capabilities(
 /// - unified diff headers (`---`, `+++`, `diff --git`, `@@`);
 /// - payload lines outside a valid section/edit command;
 /// - any unrecognized non-`+` directive line.
-pub(super) fn extract_hashline_patch_targets(
+pub(crate) fn extract_hashline_patch_targets(
     patch_text: &str,
 ) -> Result<Vec<String>, MiddlewareError> {
     if contains_bare_cr(patch_text) {

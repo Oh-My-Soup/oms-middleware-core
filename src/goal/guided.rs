@@ -208,12 +208,12 @@ impl GuidedGoalSession {
                 "cannot confirm guided-goal without a proposed draft".to_owned(),
             ));
         };
-        controller.set_budget_config(draft.suggested_budget.clone())?;
-        let record = controller.create_goal(
+        let record = controller.create_goal_with_budget(
             session_id,
             branch_id,
             draft.objective.clone(),
             draft.acceptance_criteria.clone(),
+            draft.suggested_budget.clone(),
             now_unix_ms,
         )?;
         self.phase = GuidedGoalPhase::Committed;
@@ -227,6 +227,14 @@ impl GuidedGoalSession {
         checkpoint_id: &str,
         now_unix_ms: u64,
     ) -> Result<(), MiddlewareError> {
+        if self.phase != GuidedGoalPhase::Committed {
+            return Err(MiddlewareError::InvalidLifecycleTransition {
+                component: "guided_goal",
+                from: format!("{:?}", self.phase),
+                action: "mark_checkpoint_completed".to_owned(),
+                reason: "checkpoints can only be completed during Committed phase".to_owned(),
+            });
+        }
         let Some(draft) = self.draft.as_mut() else {
             return Err(MiddlewareError::InvalidConstraint(
                 "no guided-goal checkpoints exist".to_owned(),
@@ -262,7 +270,7 @@ impl GuidedGoalSession {
     }
 }
 
-pub(crate) fn escape_xml_text(raw: &str) -> String {
+pub(super) fn escape_xml_text(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

@@ -30,6 +30,7 @@ use crate::{
         PlanCompactionProtection, PlanModeSettings, PlanModeState, PlanModelTransition,
         PlanProposal, PlanReviewOutcome, ResolvedPlanModel, SubmitPlanProposalRequest,
     },
+    tool_class::{capability_scheduling_class, classify_tool_invocation, max_scheduling_class},
 };
 
 /// Active agent execution mode enforced by [`ModeGateMiddleware`].
@@ -554,67 +555,8 @@ impl ModeGateMiddleware {
         state: &ModeGateState,
         invocation: &ToolInvocation,
     ) -> SchedulingClass {
-        let mut class = if let Some(&registered) = state.tool_classes.get(&invocation.tool_id) {
-            registered
-        } else if invocation.granted_capabilities.is_empty() {
-            // Fail closed for unrecognized tools in restricted modes.
-            SchedulingClass::Exec
-        } else {
-            SchedulingClass::Read
-        };
-
-        // Always upgrade inferred scheduling class when granted capabilities include any
-        // mutating, external-effect, or non-read delegated capability, even if `tool_id`
-        // matches a built-in or registered read name.
-        for capability in &invocation.granted_capabilities {
-            class = max_scheduling_class(class, capability_scheduling_class(capability));
-        }
-
-        class
+        classify_tool_invocation(&state.tool_classes, invocation)
     }
-}
-
-const fn scheduling_class_rank(class: SchedulingClass) -> u8 {
-    match class {
-        SchedulingClass::Read => 0,
-        SchedulingClass::Write => 1,
-        SchedulingClass::Exec => 2,
-    }
-}
-
-const fn max_scheduling_class(left: SchedulingClass, right: SchedulingClass) -> SchedulingClass {
-    if scheduling_class_rank(left) >= scheduling_class_rank(right) {
-        left
-    } else {
-        right
-    }
-}
-
-fn capability_scheduling_class(root: &CapabilitySpec) -> SchedulingClass {
-    let mut class = SchedulingClass::Read;
-    let mut pending = vec![root];
-    while let Some(capability) = pending.pop() {
-        match capability {
-            CapabilitySpec::FsRead { .. }
-            | CapabilitySpec::SessionRead { .. }
-            | CapabilitySpec::ArtifactRead { .. } => {}
-            CapabilitySpec::FsWrite { .. } | CapabilitySpec::SessionAppend { .. } => {
-                class = max_scheduling_class(class, SchedulingClass::Write);
-            }
-            CapabilitySpec::ProcessSpawn { .. }
-            | CapabilitySpec::NetworkConnect { .. }
-            | CapabilitySpec::SecretUse { .. } => {
-                return SchedulingClass::Exec;
-            }
-            CapabilitySpec::Delegate { delegatable, .. } => {
-                if delegatable.is_empty() {
-                    return SchedulingClass::Exec;
-                }
-                pending.extend(delegatable);
-            }
-        }
-    }
-    class
 }
 
 #[async_trait]

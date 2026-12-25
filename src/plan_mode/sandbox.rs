@@ -8,7 +8,7 @@
 //! closed.
 
 mod disk;
-mod write_policy;
+pub(crate) mod write_policy;
 
 use std::{
     ffi::OsStr,

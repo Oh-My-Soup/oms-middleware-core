@@ -237,16 +237,17 @@ fn extract_modified_base_paths(res: &ToolResultBlock, call: Option<&ToolCallSpec
 }
 
 /// Detect earlier read tool results superseded by a fresher read OR a fresher successful
-/// edit/write/patch/delete targeting the same file path.
+/// edit/write/patch/delete targeting the same file path, keyed strictly by
+/// `(entry_id, block_idx)` so multi-`ToolResult` messages never corrupt sibling results.
 ///
 /// Walks newest -> oldest so failed writes or failed reads never invalidate an earlier valid read.
 pub(super) fn detect_superseded_reads(
     messages: &[CanonicalMessage],
     protected_entries: &BTreeSet<u64>,
     protected_tools: &BTreeSet<String>,
-) -> BTreeMap<u64, SupersededReadMatch> {
+) -> BTreeMap<(u64, usize), SupersededReadMatch> {
     let tool_calls = index_tool_calls(messages);
-    let mut superseded: BTreeMap<u64, SupersededReadMatch> = BTreeMap::new();
+    let mut superseded: BTreeMap<(u64, usize), SupersededReadMatch> = BTreeMap::new();
     // Base path -> entry_id of the newest successful write/edit touching that path.
     let mut newer_edit_by_base: BTreeMap<String, u64> = BTreeMap::new();
     // Base path -> entry_id of the newest complete (non-range, non-truncated) read.
@@ -255,7 +256,7 @@ pub(super) fn detect_superseded_reads(
     let mut newer_exact_read: BTreeMap<String, u64> = BTreeMap::new();
 
     for msg in messages.iter().rev() {
-        for block in &msg.content {
+        for (block_idx, block) in msg.content.iter().enumerate().rev() {
             let ContentBlock::ToolResult(res) = block else {
                 continue;
             };
@@ -284,12 +285,14 @@ pub(super) fn detect_superseded_reads(
                 continue;
             };
 
-            let is_protected =
-                protected_entries.contains(&msg.entry_id) || protected_tools.contains(tool_name);
+            let is_protected = protected_entries.contains(&msg.entry_id)
+                || protected_tools.contains(tool_name)
+                || protected_tools.contains(&res.tool_name);
 
             if !is_protected {
+                let key = (msg.entry_id, block_idx);
                 if let Some(&edit_eid) = newer_edit_by_base.get(&base_path) {
-                    superseded.entry(msg.entry_id).or_insert(SupersededReadMatch {
+                    superseded.entry(key).or_insert(SupersededReadMatch {
                         path: base_path.clone(),
                         superseded_by_entry_id: edit_eid,
                         reason: format!(
@@ -297,25 +300,21 @@ pub(super) fn detect_superseded_reads(
                         ),
                     });
                 } else if let Some(&full_eid) = newer_full_read_by_base.get(&base_path) {
-                    superseded
-                        .entry(msg.entry_id)
-                        .or_insert(SupersededReadMatch {
-                            path: base_path.clone(),
-                            superseded_by_entry_id: full_eid,
-                            reason: format!(
-                                "superseded by newer full read of `{base_path}` at entry {full_eid}"
-                            ),
-                        });
+                    superseded.entry(key).or_insert(SupersededReadMatch {
+                        path: base_path.clone(),
+                        superseded_by_entry_id: full_eid,
+                        reason: format!(
+                            "superseded by newer full read of `{base_path}` at entry {full_eid}"
+                        ),
+                    });
                 } else if let Some(&same_eid) = newer_exact_read.get(&exact_key) {
-                    superseded
-                        .entry(msg.entry_id)
-                        .or_insert(SupersededReadMatch {
-                            path: base_path.clone(),
-                            superseded_by_entry_id: same_eid,
-                            reason: format!(
-                                "superseded by newer read of `{base_path}` at entry {same_eid}"
-                            ),
-                        });
+                    superseded.entry(key).or_insert(SupersededReadMatch {
+                        path: base_path.clone(),
+                        superseded_by_entry_id: same_eid,
+                        reason: format!(
+                            "superseded by newer read of `{base_path}` at entry {same_eid}"
+                        ),
+                    });
                 }
             }
 
@@ -332,23 +331,34 @@ pub(super) fn detect_superseded_reads(
 }
 
 /// Detect non-error tool results flagged as contextually useless (e.g. `details_json.useless == true`,
-/// `uneventful == true`, or zero-match verbose search output).
+/// `uneventful == true`, or zero-match verbose search output), keyed strictly by
+/// `(entry_id, block_idx)`.
 pub(super) fn detect_useless_results(
     messages: &[CanonicalMessage],
     protected_entries: &BTreeSet<u64>,
     protected_tools: &BTreeSet<String>,
-    already_superseded: &BTreeSet<u64>,
-) -> BTreeMap<u64, UselessResultMatch> {
+    already_superseded: &BTreeSet<(u64, usize)>,
+) -> BTreeMap<(u64, usize), UselessResultMatch> {
+    let tool_calls = index_tool_calls(messages);
     let mut useless = BTreeMap::new();
     for msg in messages {
-        if protected_entries.contains(&msg.entry_id) || already_superseded.contains(&msg.entry_id) {
+        if protected_entries.contains(&msg.entry_id) {
             continue;
         }
-        for block in &msg.content {
+        for (block_idx, block) in msg.content.iter().enumerate() {
+            let key = (msg.entry_id, block_idx);
+            if already_superseded.contains(&key) {
+                continue;
+            }
             let ContentBlock::ToolResult(res) = block else {
                 continue;
             };
-            if protected_tools.contains(&res.tool_name) {
+            let call_tool = tool_calls
+                .get(&res.logical_call_id)
+                .map(|spec| spec.tool_name.as_str());
+            if protected_tools.contains(&res.tool_name)
+                || call_tool.is_some_and(|name| protected_tools.contains(name))
+            {
                 continue;
             }
             let ToolOutcome::Completed { output } = &res.outcome else {
@@ -387,12 +397,12 @@ pub(super) fn detect_useless_results(
             let total_payload_bytes = text_bytes.saturating_add(details_bytes);
 
             if explicitly_useless {
-                useless.entry(msg.entry_id).or_insert(UselessResultMatch {
+                useless.entry(key).or_insert(UselessResultMatch {
                     tool_name: res.tool_name.clone(),
                     reason: "tool flagged result as contextually useless".to_owned(),
                 });
             } else if zero_matches && total_payload_bytes > 48 {
-                useless.entry(msg.entry_id).or_insert(UselessResultMatch {
+                useless.entry(key).or_insert(UselessResultMatch {
                     tool_name: res.tool_name.clone(),
                     reason: "zero-match search result elided".to_owned(),
                 });

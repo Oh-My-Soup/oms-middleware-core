@@ -5,23 +5,17 @@
 mod budget;
 mod guided;
 mod progress;
+mod state;
 mod tool;
+mod types;
 
-use std::{
-    fmt,
-    sync::{Arc, RwLock},
-};
+use std::sync::{Arc, RwLock};
 
 use oms_contracts::{
     BlobRef, BranchId, CanonicalMessage, ContentDigest, ExecutionContextScope, ModuleIdentity,
     PromptContribution, PromptRegion, SessionId, TrustClass, TurnId,
 };
-use serde::{Deserialize, Serialize};
 
-use self::progress::{
-    check_budget_breach, render_active_goal_prompt, render_budget_limit_prompt,
-    render_continuation_prompt,
-};
 pub use self::{
     budget::{
         DEFAULT_MAX_GOAL_CONTINUATION_TURNS, DEFAULT_NO_PROGRESS_LIMIT, GoalBudgetBreach,
@@ -38,181 +32,24 @@ pub use self::{
         compute_turn_activity_digest,
     },
     tool::{GOAL_TOOL_ID, GoalTool, GoalToolDetails, GoalToolInput, GoalToolOperation},
+    types::{
+        GoalBlocker, GoalContinuationDecision, GoalId, GoalMilestone, GoalRecord, GoalStatus,
+        MAX_GOAL_BLOCKERS, MAX_GOAL_CRITERIA, MAX_GOAL_ID_LEN, MAX_GOAL_MILESTONES,
+        MAX_GOAL_OBJECTIVE_BYTES,
+    },
+};
+use self::{
+    progress::{
+        check_budget_breach, render_active_goal_prompt, render_budget_limit_prompt,
+        render_continuation_prompt,
+    },
+    state::{
+        GoalInnerState, GoalScopedError, apply_usage_locked, create_goal_locked,
+        ensure_no_non_terminal_goal, flush_wall_clock_locked, unwrap_public_goal_result,
+        validate_goal_inputs, verify_goal_scope,
+    },
 };
 use crate::error::MiddlewareError;
-
-/// Maximum UTF-8 byte size of a goal objective (`CS-37`).
-pub const MAX_GOAL_OBJECTIVE_BYTES: usize = 16 * 1024;
-
-/// Maximum acceptance criteria attached to one goal (`CS-37`).
-pub const MAX_GOAL_CRITERIA: usize = 32;
-
-/// Maximum milestones recorded on a single goal (`CS-37`).
-pub const MAX_GOAL_MILESTONES: usize = 128;
-
-/// Maximum blockers recorded on a single goal (`CS-37`).
-pub const MAX_GOAL_BLOCKERS: usize = 64;
-
-/// Maximum byte length of a [`GoalId`] (`CS-27`, `CS-37`).
-pub const MAX_GOAL_ID_LEN: usize = 64;
-
-/// Typed bounded identifier for a tracked Goal (`CS-27`, `CS-82`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct GoalId(String);
-
-impl GoalId {
-    /// Validate and construct a bounded [`GoalId`].
-    pub fn new(raw: impl Into<String>) -> Result<Self, MiddlewareError> {
-        let value = raw.into();
-        if value.is_empty() || value.len() > MAX_GOAL_ID_LEN {
-            return Err(MiddlewareError::InvalidConstraint(format!(
-                "goal id length must be within 1..={MAX_GOAL_ID_LEN}"
-            )));
-        }
-        if !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err(MiddlewareError::InvalidConstraint(
-                "goal id must contain only ASCII letters, digits, `-`, or `_`".to_owned(),
-            ));
-        }
-        Ok(Self(value))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for GoalId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-/// Lifecycle status of a tracked autonomous goal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GoalStatus {
-    Active,
-    Paused,
-    BudgetLimited,
-    Blocked,
-    Completed,
-    Dropped,
-    CircuitBroken,
-}
-
-impl GoalStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Paused => "paused",
-            Self::BudgetLimited => "budget_limited",
-            Self::Blocked => "blocked",
-            Self::Completed => "completed",
-            Self::Dropped => "dropped",
-            Self::CircuitBroken => "circuit_broken",
-        }
-    }
-
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Dropped | Self::CircuitBroken)
-    }
-}
-
-/// Recorded milestone declared during autonomous goal execution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalMilestone {
-    pub sequence: u32,
-    pub summary: String,
-    pub turn_id: TurnId,
-    pub recorded_at_unix_ms: u64,
-}
-
-/// Recorded blocker halting autonomous continuation until resolved.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalBlocker {
-    pub reason: String,
-    pub requires_user_input: bool,
-    pub turn_id: TurnId,
-    pub recorded_at_unix_ms: u64,
-}
-
-/// Durable snapshot of a tracked goal and its resource accounting.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GoalRecord {
-    pub id: GoalId,
-    pub session_id: SessionId,
-    pub branch_id: BranchId,
-    pub objective: String,
-    #[serde(default)]
-    pub acceptance_criteria: Vec<String>,
-    pub status: GoalStatus,
-    #[serde(default)]
-    pub milestones: Vec<GoalMilestone>,
-    #[serde(default)]
-    pub blockers: Vec<GoalBlocker>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub completion_summary: Option<String>,
-    pub tokens_used: u64,
-    pub elapsed_ms: u64,
-    pub cost_micros_usd: u64,
-    pub continuation_turns: u32,
-    pub consecutive_no_progress_turns: u32,
-    pub created_at_unix_ms: u64,
-    pub updated_at_unix_ms: u64,
-}
-
-/// Continuation loop decision returned by [`GoalController::evaluate_turn_end`] and
-/// [`GoalController::check_before_turn`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "decision", rename_all = "snake_case")]
-pub enum GoalContinuationDecision {
-    /// No active goal is running.
-    Inactive,
-    /// Schedule another autonomous continuation turn with the provided prompt.
-    Continue {
-        continuation_prompt: String,
-        turn_number: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cost_warning: Option<String>,
-    },
-    /// Goal finished successfully.
-    StopCompleted { goal: GoalRecord, summary: String },
-    /// Goal halted due to a declared blocker.
-    StopBlocked {
-        goal: GoalRecord,
-        blocker: GoalBlocker,
-    },
-    /// Goal is paused.
-    StopPaused { goal: GoalRecord },
-    /// Hard token, wall-clock, USD-cost, or continuation-turn cap cut off execution.
-    StopBudgetExceeded {
-        goal: GoalRecord,
-        breach: GoalBudgetBreach,
-        steering_prompt: String,
-    },
-    /// No-progress circuit breaker tripped after consecutive stalled turns.
-    StopNoProgressCircuitBreaker {
-        goal: GoalRecord,
-        consecutive_stalls: u32,
-        reason: String,
-    },
-}
-
-#[derive(Debug)]
-struct GoalInnerState {
-    budget: GoalBudgetConfig,
-    goal: Option<GoalRecord>,
-    next_goal_seq: u64,
-    last_wall_accounted_ms: Option<u64>,
-    cost_warning_emitted: bool,
-    last_activity_digest: Option<ContentDigest>,
-    milestones_at_last_turn_end: usize,
-}
 
 /// Shared, thread-safe autonomous continuation loop controller for `AgentMode::Goal`.
 ///
@@ -228,9 +65,11 @@ impl GoalController {
     /// Construct a new [`GoalController`] with validated [`GoalBudgetConfig`].
     pub fn new(budget: GoalBudgetConfig) -> Result<Self, MiddlewareError> {
         budget.validate()?;
+        let operator_max_tokens = budget.max_tokens;
         Ok(Self {
             state: Arc::new(RwLock::new(GoalInnerState {
                 budget,
+                operator_max_tokens,
                 goal: None,
                 next_goal_seq: 1,
                 last_wall_accounted_ms: None,
@@ -263,6 +102,7 @@ impl GoalController {
             MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
         })?;
         let inner = &mut *guard;
+        inner.operator_max_tokens = budget.max_tokens;
         inner.budget = budget;
         if let Some(goal) = inner.goal.as_mut() {
             let warn_hit = inner
@@ -288,7 +128,8 @@ impl GoalController {
 
     /// Create and activate a new autonomous goal.
     ///
-    /// Fails closed if another non-terminal goal is currently active or paused.
+    /// Fails closed if another non-terminal goal is currently active, paused, blocked, or
+    /// budget-limited.
     pub fn create_goal(
         &self,
         session_id: SessionId,
@@ -297,68 +138,115 @@ impl GoalController {
         acceptance_criteria: Vec<String>,
         now_unix_ms: u64,
     ) -> Result<GoalRecord, MiddlewareError> {
-        let objective_str = objective.into();
-        let trimmed = objective_str.trim();
-        if trimmed.is_empty() {
-            return Err(MiddlewareError::InvalidConstraint(
-                "goal objective must not be empty".to_owned(),
-            ));
-        }
-        if trimmed.len() > MAX_GOAL_OBJECTIVE_BYTES {
-            return Err(MiddlewareError::InvalidConstraint(format!(
-                "goal objective length {} exceeds max {MAX_GOAL_OBJECTIVE_BYTES} bytes",
-                trimmed.len()
-            )));
-        }
-        if acceptance_criteria.len() > MAX_GOAL_CRITERIA {
-            return Err(MiddlewareError::InvalidConstraint(format!(
-                "goal acceptance_criteria count {} exceeds max {MAX_GOAL_CRITERIA}",
-                acceptance_criteria.len()
-            )));
-        }
-
+        let objective_trimmed = validate_goal_inputs(&objective.into(), &acceptance_criteria)?;
         let mut guard = self.state.write().map_err(|_| {
             MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
         })?;
-        if let Some(existing) = &guard.goal {
-            if !existing.status.is_terminal() {
-                return Err(MiddlewareError::InvalidLifecycleTransition {
-                    component: "goal",
-                    from: existing.status.as_str().to_owned(),
-                    action: "create_goal".to_owned(),
-                    reason: "cannot create a new goal while an existing goal is non-terminal"
-                        .to_owned(),
-                });
-            }
-        }
-
-        let seq = guard.next_goal_seq;
-        guard.next_goal_seq = guard.next_goal_seq.saturating_add(1);
-        let id = GoalId::new(format!("goal-{}-{seq}", session_id.as_u64()))?;
-        let record = GoalRecord {
-            id,
+        let max_tokens = guard.operator_max_tokens;
+        let record = create_goal_locked(
+            &mut guard,
             session_id,
             branch_id,
-            objective: trimmed.to_owned(),
+            objective_trimmed,
             acceptance_criteria,
-            status: GoalStatus::Active,
-            milestones: Vec::new(),
-            blockers: Vec::new(),
-            completion_summary: None,
-            tokens_used: 0,
-            elapsed_ms: 0,
-            cost_micros_usd: 0,
-            continuation_turns: 0,
-            consecutive_no_progress_turns: 0,
-            created_at_unix_ms: now_unix_ms,
-            updated_at_unix_ms: now_unix_ms,
-        };
-        guard.goal = Some(record.clone());
-        guard.last_wall_accounted_ms = Some(now_unix_ms);
-        guard.cost_warning_emitted = false;
-        guard.last_activity_digest = None;
-        guard.milestones_at_last_turn_end = 0;
+            now_unix_ms,
+        )?;
+        guard.budget.max_tokens = max_tokens;
         Ok(record)
+    }
+
+    /// Atomically validate and apply `budget` alongside creating a new autonomous goal under a
+    /// single write lock.
+    ///
+    /// If an existing goal is non-terminal or validation fails, neither the controller's active
+    /// goal nor its budget configuration is mutated.
+    pub fn create_goal_with_budget(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        objective: impl Into<String>,
+        acceptance_criteria: Vec<String>,
+        budget: GoalBudgetConfig,
+        now_unix_ms: u64,
+    ) -> Result<GoalRecord, MiddlewareError> {
+        budget.validate()?;
+        let objective_trimmed = validate_goal_inputs(&objective.into(), &acceptance_criteria)?;
+        let mut guard = self.state.write().map_err(|_| {
+            MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
+        })?;
+        let record = create_goal_locked(
+            &mut guard,
+            session_id,
+            branch_id,
+            objective_trimmed,
+            acceptance_criteria,
+            now_unix_ms,
+        )?;
+        guard.operator_max_tokens = budget.max_tokens;
+        guard.budget = budget;
+        Ok(record)
+    }
+
+    /// Atomically create a goal from untrusted [`GoalTool`] arguments with an optional
+    /// `token_budget` that may only tighten (never amplify or bypass) the operator's hard
+    /// `max_tokens` ceiling.
+    fn create_goal_for_tool(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        objective: &str,
+        acceptance_criteria: Vec<String>,
+        token_budget: Option<u64>,
+        now_unix_ms: u64,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
+        if token_budget == Some(0) {
+            return Err(GoalScopedError::Controller(
+                MiddlewareError::InvalidConstraint("goal token_budget must be > 0".to_owned()),
+            ));
+        }
+        let objective_trimmed = validate_goal_inputs(objective, &acceptance_criteria)?;
+        let mut guard = self.state.write().map_err(|_| {
+            MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
+        })?;
+        ensure_no_non_terminal_goal(&guard)?;
+        let effective_max_tokens = match (guard.operator_max_tokens, token_budget) {
+            (Some(ceiling), Some(requested)) if requested > ceiling => {
+                return Err(GoalScopedError::BudgetAmplification(format!(
+                    "requested token_budget ({requested}) exceeds operator max_tokens ceiling ({ceiling})"
+                )));
+            }
+            (Some(ceiling), Some(requested)) => Some(requested.min(ceiling)),
+            (Some(ceiling), None) => Some(ceiling),
+            (None, Some(requested)) => Some(requested),
+            (None, None) => None,
+        };
+        let record = create_goal_locked(
+            &mut guard,
+            session_id,
+            branch_id,
+            objective_trimmed,
+            acceptance_criteria,
+            now_unix_ms,
+        )?;
+        guard.budget.max_tokens = effective_max_tokens;
+        Ok((record, guard.budget.clone()))
+    }
+
+    /// Inspect the tracked goal verifying `(session_id, branch_id)` ownership atomically.
+    fn current_goal_for_scope(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+    ) -> Result<(Option<GoalRecord>, GoalBudgetConfig), GoalScopedError> {
+        let guard = self.state.read().map_err(|_| {
+            MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
+        })?;
+        if let Some(goal) = &guard.goal {
+            verify_goal_scope(goal, Some((session_id, branch_id)), "get_goal")?;
+            Ok((Some(goal.clone()), guard.budget.clone()))
+        } else {
+            Ok((None, guard.budget.clone()))
+        }
     }
 
     /// Declare a completed milestone on the active goal.
@@ -369,11 +257,33 @@ impl GoalController {
         now_unix_ms: u64,
     ) -> Result<GoalRecord, MiddlewareError> {
         let raw = summary.into();
+        unwrap_public_goal_result(self.record_milestone_inner(&raw, turn_id, now_unix_ms, None))
+    }
+
+    fn record_milestone_for_scope(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        summary: &str,
+        turn_id: TurnId,
+        now_unix_ms: u64,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
+        self.record_milestone_inner(summary, turn_id, now_unix_ms, Some((session_id, branch_id)))
+    }
+
+    fn record_milestone_inner(
+        &self,
+        raw: &str,
+        turn_id: TurnId,
+        now_unix_ms: u64,
+        expected_scope: Option<(SessionId, BranchId)>,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(MiddlewareError::InvalidConstraint(
                 "milestone summary must not be empty".to_owned(),
-            ));
+            )
+            .into());
         }
         let mut guard = self.state.write().map_err(|_| {
             MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
@@ -384,20 +294,24 @@ impl GoalController {
                 from: "none".to_owned(),
                 action: "record_milestone".to_owned(),
                 reason: "no active goal".to_owned(),
-            });
+            }
+            .into());
         };
+        verify_goal_scope(goal, expected_scope, "record_milestone")?;
         if goal.status.is_terminal() {
             return Err(MiddlewareError::InvalidLifecycleTransition {
                 component: "goal",
                 from: goal.status.as_str().to_owned(),
                 action: "record_milestone".to_owned(),
                 reason: "cannot record milestone on terminal goal".to_owned(),
-            });
+            }
+            .into());
         }
         if goal.milestones.len() >= MAX_GOAL_MILESTONES {
             return Err(MiddlewareError::InvalidConstraint(format!(
                 "goal milestone limit ({MAX_GOAL_MILESTONES}) reached"
-            )));
+            ))
+            .into());
         }
         let sequence = u32::try_from(goal.milestones.len().saturating_add(1)).unwrap_or(u32::MAX);
         goal.milestones.push(GoalMilestone {
@@ -408,7 +322,7 @@ impl GoalController {
         });
         goal.consecutive_no_progress_turns = 0;
         goal.updated_at_unix_ms = now_unix_ms;
-        Ok(goal.clone())
+        Ok((goal.clone(), guard.budget.clone()))
     }
 
     /// Declare a blocker halting autonomous continuation (`Active -> Blocked`).
@@ -420,11 +334,47 @@ impl GoalController {
         now_unix_ms: u64,
     ) -> Result<GoalRecord, MiddlewareError> {
         let raw = reason.into();
+        unwrap_public_goal_result(self.declare_blocker_inner(
+            &raw,
+            requires_user_input,
+            turn_id,
+            now_unix_ms,
+            None,
+        ))
+    }
+
+    fn declare_blocker_for_scope(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        reason: &str,
+        requires_user_input: bool,
+        turn_id: TurnId,
+        now_unix_ms: u64,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
+        self.declare_blocker_inner(
+            reason,
+            requires_user_input,
+            turn_id,
+            now_unix_ms,
+            Some((session_id, branch_id)),
+        )
+    }
+
+    fn declare_blocker_inner(
+        &self,
+        raw: &str,
+        requires_user_input: bool,
+        turn_id: TurnId,
+        now_unix_ms: u64,
+        expected_scope: Option<(SessionId, BranchId)>,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(MiddlewareError::InvalidConstraint(
                 "blocker reason must not be empty".to_owned(),
-            ));
+            )
+            .into());
         }
         let mut guard = self.state.write().map_err(|_| {
             MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
@@ -435,20 +385,24 @@ impl GoalController {
                 from: "none".to_owned(),
                 action: "declare_blocker".to_owned(),
                 reason: "no active goal".to_owned(),
-            });
+            }
+            .into());
         };
+        verify_goal_scope(goal, expected_scope, "declare_blocker")?;
         if goal.status.is_terminal() {
             return Err(MiddlewareError::InvalidLifecycleTransition {
                 component: "goal",
                 from: goal.status.as_str().to_owned(),
                 action: "declare_blocker".to_owned(),
                 reason: "cannot declare blocker on terminal goal".to_owned(),
-            });
+            }
+            .into());
         }
         if goal.blockers.len() >= MAX_GOAL_BLOCKERS {
             return Err(MiddlewareError::InvalidConstraint(format!(
                 "goal blocker limit ({MAX_GOAL_BLOCKERS}) reached"
-            )));
+            ))
+            .into());
         }
         goal.blockers.push(GoalBlocker {
             reason: trimmed.to_owned(),
@@ -460,7 +414,7 @@ impl GoalController {
         goal.updated_at_unix_ms = now_unix_ms;
         let cloned = goal.clone();
         guard.last_wall_accounted_ms = None;
-        Ok(cloned)
+        Ok((cloned, guard.budget.clone()))
     }
 
     /// Mark the active goal completed (`-> Completed`).
@@ -469,9 +423,48 @@ impl GoalController {
         summary: impl Into<String>,
         now_unix_ms: u64,
     ) -> Result<GoalRecord, MiddlewareError> {
+        let raw = summary.into();
+        unwrap_public_goal_result(self.complete_goal_inner(&raw, now_unix_ms, None))
+    }
+
+    fn complete_goal_for_scope(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        summary: &str,
+        now_unix_ms: u64,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
+        self.complete_goal_inner(summary, now_unix_ms, Some((session_id, branch_id)))
+    }
+
+    fn complete_goal_inner(
+        &self,
+        raw: &str,
+        now_unix_ms: u64,
+        expected_scope: Option<(SessionId, BranchId)>,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
         let mut guard = self.state.write().map_err(|_| {
             MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
         })?;
+        let Some(goal) = guard.goal.as_ref() else {
+            return Err(MiddlewareError::InvalidLifecycleTransition {
+                component: "goal",
+                from: "none".to_owned(),
+                action: "complete_goal".to_owned(),
+                reason: "no active goal".to_owned(),
+            }
+            .into());
+        };
+        verify_goal_scope(goal, expected_scope, "complete_goal")?;
+        if goal.status.is_terminal() {
+            return Err(MiddlewareError::InvalidLifecycleTransition {
+                component: "goal",
+                from: goal.status.as_str().to_owned(),
+                action: "complete_goal".to_owned(),
+                reason: "goal is already in a terminal state".to_owned(),
+            }
+            .into());
+        }
         flush_wall_clock_locked(&mut guard, now_unix_ms);
         let Some(goal) = guard.goal.as_mut() else {
             return Err(MiddlewareError::InvalidLifecycleTransition {
@@ -479,17 +472,9 @@ impl GoalController {
                 from: "none".to_owned(),
                 action: "complete_goal".to_owned(),
                 reason: "no active goal".to_owned(),
-            });
+            }
+            .into());
         };
-        if goal.status.is_terminal() {
-            return Err(MiddlewareError::InvalidLifecycleTransition {
-                component: "goal",
-                from: goal.status.as_str().to_owned(),
-                action: "complete_goal".to_owned(),
-                reason: "goal is already in a terminal state".to_owned(),
-            });
-        }
-        let raw = summary.into();
         let trimmed = raw.trim();
         goal.completion_summary = Some(if trimmed.is_empty() {
             "Goal achieved.".to_owned()
@@ -500,14 +485,50 @@ impl GoalController {
         goal.updated_at_unix_ms = now_unix_ms;
         let cloned = goal.clone();
         guard.last_wall_accounted_ms = None;
-        Ok(cloned)
+        Ok((cloned, guard.budget.clone()))
     }
 
     /// Pause the active goal without losing accumulated progress or budget accounting.
     pub fn pause_goal(&self, now_unix_ms: u64) -> Result<GoalRecord, MiddlewareError> {
+        unwrap_public_goal_result(self.pause_goal_inner(now_unix_ms, None))
+    }
+
+    fn pause_goal_for_scope(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        now_unix_ms: u64,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
+        self.pause_goal_inner(now_unix_ms, Some((session_id, branch_id)))
+    }
+
+    fn pause_goal_inner(
+        &self,
+        now_unix_ms: u64,
+        expected_scope: Option<(SessionId, BranchId)>,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
         let mut guard = self.state.write().map_err(|_| {
             MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
         })?;
+        let Some(goal) = guard.goal.as_ref() else {
+            return Err(MiddlewareError::InvalidLifecycleTransition {
+                component: "goal",
+                from: "none".to_owned(),
+                action: "pause_goal".to_owned(),
+                reason: "no goal to pause".to_owned(),
+            }
+            .into());
+        };
+        verify_goal_scope(goal, expected_scope, "pause_goal")?;
+        if goal.status.is_terminal() {
+            return Err(MiddlewareError::InvalidLifecycleTransition {
+                component: "goal",
+                from: goal.status.as_str().to_owned(),
+                action: "pause_goal".to_owned(),
+                reason: "cannot pause terminal goal".to_owned(),
+            }
+            .into());
+        }
         flush_wall_clock_locked(&mut guard, now_unix_ms);
         let Some(goal) = guard.goal.as_mut() else {
             return Err(MiddlewareError::InvalidLifecycleTransition {
@@ -515,26 +536,39 @@ impl GoalController {
                 from: "none".to_owned(),
                 action: "pause_goal".to_owned(),
                 reason: "no goal to pause".to_owned(),
-            });
+            }
+            .into());
         };
-        if goal.status.is_terminal() {
-            return Err(MiddlewareError::InvalidLifecycleTransition {
-                component: "goal",
-                from: goal.status.as_str().to_owned(),
-                action: "pause_goal".to_owned(),
-                reason: "cannot pause terminal goal".to_owned(),
-            });
-        }
         goal.status = GoalStatus::Paused;
         goal.updated_at_unix_ms = now_unix_ms;
         let cloned = goal.clone();
         guard.last_wall_accounted_ms = None;
-        Ok(cloned)
+        Ok((cloned, guard.budget.clone()))
     }
 
-    /// Resume a paused or blocked goal (if budgets remain available; spent budgets remain
-    /// `BudgetLimited` until budgets are raised!).
+    /// Resume a paused, blocked, or budget-limited goal (if budgets remain available; spent
+    /// budgets remain `BudgetLimited` until budgets are raised!).
+    ///
+    /// Rejects already-`Active` and terminal goals, and preserves `consecutive_no_progress_turns`
+    /// so repeated pause/resume calls cannot reset or defeat the no-progress circuit breaker.
     pub fn resume_goal(&self, now_unix_ms: u64) -> Result<GoalRecord, MiddlewareError> {
+        unwrap_public_goal_result(self.resume_goal_inner(now_unix_ms, None))
+    }
+
+    fn resume_goal_for_scope(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        now_unix_ms: u64,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
+        self.resume_goal_inner(now_unix_ms, Some((session_id, branch_id)))
+    }
+
+    fn resume_goal_inner(
+        &self,
+        now_unix_ms: u64,
+        expected_scope: Option<(SessionId, BranchId)>,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
         let mut guard = self.state.write().map_err(|_| {
             MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
         })?;
@@ -545,33 +579,65 @@ impl GoalController {
                 from: "none".to_owned(),
                 action: "resume_goal".to_owned(),
                 reason: "no goal to resume".to_owned(),
-            });
+            }
+            .into());
         };
-        if goal.status.is_terminal() {
+        verify_goal_scope(goal, expected_scope, "resume_goal")?;
+        if !matches!(
+            goal.status,
+            GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::BudgetLimited
+        ) {
             return Err(MiddlewareError::InvalidLifecycleTransition {
                 component: "goal",
                 from: goal.status.as_str().to_owned(),
                 action: "resume_goal".to_owned(),
-                reason: "cannot resume terminal goal".to_owned(),
-            });
+                reason: "only paused, blocked, or budget_limited goals can be resumed".to_owned(),
+            }
+            .into());
         }
         goal.status = if check_budget_breach(goal, &budget).is_some() {
             GoalStatus::BudgetLimited
         } else {
             GoalStatus::Active
         };
-        goal.consecutive_no_progress_turns = 0;
         goal.updated_at_unix_ms = now_unix_ms;
         let cloned = goal.clone();
         guard.last_wall_accounted_ms = Some(now_unix_ms);
-        Ok(cloned)
+        Ok((cloned, budget))
     }
 
     /// Drop the current goal (`-> Dropped`).
     pub fn drop_goal(&self, now_unix_ms: u64) -> Result<GoalRecord, MiddlewareError> {
+        unwrap_public_goal_result(self.drop_goal_inner(now_unix_ms, None))
+    }
+
+    fn drop_goal_for_scope(
+        &self,
+        session_id: SessionId,
+        branch_id: BranchId,
+        now_unix_ms: u64,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
+        self.drop_goal_inner(now_unix_ms, Some((session_id, branch_id)))
+    }
+
+    fn drop_goal_inner(
+        &self,
+        now_unix_ms: u64,
+        expected_scope: Option<(SessionId, BranchId)>,
+    ) -> Result<(GoalRecord, GoalBudgetConfig), GoalScopedError> {
         let mut guard = self.state.write().map_err(|_| {
             MiddlewareError::InvalidConstraint("goal controller lock poisoned".into())
         })?;
+        let Some(goal) = guard.goal.as_ref() else {
+            return Err(MiddlewareError::InvalidLifecycleTransition {
+                component: "goal",
+                from: "none".to_owned(),
+                action: "drop_goal".to_owned(),
+                reason: "no goal to drop".to_owned(),
+            }
+            .into());
+        };
+        verify_goal_scope(goal, expected_scope, "drop_goal")?;
         flush_wall_clock_locked(&mut guard, now_unix_ms);
         let Some(goal) = guard.goal.as_mut() else {
             return Err(MiddlewareError::InvalidLifecycleTransition {
@@ -579,13 +645,14 @@ impl GoalController {
                 from: "none".to_owned(),
                 action: "drop_goal".to_owned(),
                 reason: "no goal to drop".to_owned(),
-            });
+            }
+            .into());
         };
         goal.status = GoalStatus::Dropped;
         goal.updated_at_unix_ms = now_unix_ms;
         let cloned = goal.clone();
         guard.last_wall_accounted_ms = None;
-        Ok(cloned)
+        Ok((cloned, guard.budget.clone()))
     }
 
     /// Flush incremental token, wall-clock, and USD-cost usage, emitting a one-shot cost
@@ -861,85 +928,5 @@ impl GoalController {
             estimated_cost: (text.len() as u64).div_ceil(4).saturating_add(8),
             provenance: format!("goal_controller:{}", goal.id),
         })
-    }
-}
-
-fn flush_wall_clock_locked(guard: &mut GoalInnerState, now_unix_ms: u64) {
-    let Some(goal) = guard.goal.as_mut() else {
-        return;
-    };
-    if !matches!(goal.status, GoalStatus::Active | GoalStatus::BudgetLimited) {
-        return;
-    }
-    if let Some(last) = guard.last_wall_accounted_ms {
-        let delta_ms = now_unix_ms.saturating_sub(last);
-        if delta_ms > 0 {
-            goal.elapsed_ms = goal.elapsed_ms.saturating_add(delta_ms);
-            goal.updated_at_unix_ms = now_unix_ms;
-            guard.last_wall_accounted_ms = Some(now_unix_ms);
-        }
-    } else {
-        guard.last_wall_accounted_ms = Some(now_unix_ms);
-    }
-}
-
-fn apply_usage_locked(
-    guard: &mut GoalInnerState,
-    delta: GoalUsageDelta,
-    now_unix_ms: u64,
-) -> GoalUsageReport {
-    if delta.elapsed_ms == 0 {
-        flush_wall_clock_locked(guard, now_unix_ms);
-    }
-    let budget = guard.budget.clone();
-    let Some(goal) = guard.goal.as_mut() else {
-        return GoalUsageReport {
-            tokens_used: 0,
-            elapsed_ms: 0,
-            cost_micros_usd: 0,
-            cost_warning: None,
-            budget_breach: None,
-        };
-    };
-
-    if matches!(goal.status, GoalStatus::Active | GoalStatus::BudgetLimited) {
-        goal.tokens_used = goal.tokens_used.saturating_add(delta.billable_tokens());
-        if delta.elapsed_ms > 0 {
-            goal.elapsed_ms = goal.elapsed_ms.saturating_add(delta.elapsed_ms);
-            guard.last_wall_accounted_ms = Some(now_unix_ms);
-        }
-        goal.cost_micros_usd = goal.cost_micros_usd.saturating_add(delta.cost_micros_usd);
-        goal.updated_at_unix_ms = now_unix_ms;
-    }
-
-    let cost_warning = if guard.cost_warning_emitted {
-        None
-    } else if let Some(warn_threshold) = budget.warn_cost_micros_usd {
-        if goal.cost_micros_usd >= warn_threshold {
-            guard.cost_warning_emitted = true;
-            Some(format!(
-                "Cost warning: goal `{}` spent {}, past its {} warning threshold (--warn-cost).",
-                goal.id,
-                format_usd_micros(goal.cost_micros_usd),
-                format_usd_micros(warn_threshold)
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let budget_breach = check_budget_breach(goal, &budget);
-    if budget_breach.is_some() && goal.status == GoalStatus::Active {
-        goal.status = GoalStatus::BudgetLimited;
-    }
-
-    GoalUsageReport {
-        tokens_used: goal.tokens_used,
-        elapsed_ms: goal.elapsed_ms,
-        cost_micros_usd: goal.cost_micros_usd,
-        cost_warning,
-        budget_breach,
     }
 }

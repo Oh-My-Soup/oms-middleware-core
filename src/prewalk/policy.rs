@@ -1,0 +1,467 @@
+//! Fail-closed armed plan-write confinement and R16 trusted handoff approval verification
+//! for [`crate::PrewalkController`] (`R13`, `R16`, `CS-34`, `CS-85`).
+
+use std::path::Path;
+
+use oms_contracts::{
+    ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
+    BranchId, CapabilitySpec, ContentDigest, ExecutionContextScope, LogicalCallId,
+    RelativeResourcePath, ResourceHandleId, SessionId, SpeculationClass,
+};
+
+use crate::{
+    error::MiddlewareError,
+    plan_mode::{
+        LOCAL_PLAN_SCHEME, PlanApprovalEpochs,
+        plan_write_policy::{
+            PATH_ARG_KEYS, extract_hashline_patch_targets, is_destructive_tool_id,
+            validate_write_arguments,
+        },
+    },
+    prewalk::PrewalkArtifact,
+};
+
+/// Logical tool identifier recorded on R16 prewalk handoff approval [`AuthorizationBinding`]s.
+pub const PREWALK_APPROVAL_TOOL_ID: &str = "oms/prewalk/approve";
+
+/// Verify whether a `SchedulingClass::Write` invocation during [`crate::PrewalkPhase::Armed`]
+/// strictly targets ONLY `allowed_plan_write_path` within the bound `(session_id, branch_id)`,
+/// enforcing the same fail-closed safeguards as Wave 1 [`crate::PlanSandbox`]:
+/// - session/branch ownership check;
+/// - destructive tool denial (`delete_file`, `fs_remove`, `fs_rename`, etc.);
+/// - `granted_capabilities` confinement (no `"workspace"` writes for `local://`, no unbounded
+///   `subpath: None`, no `SessionAppend`/`ProcessSpawn`/`NetworkConnect`/`SecretUse`/`Delegate`);
+/// - strict top-level argument key allowlist (rejecting extra/unknown/multi-target/forbidden keys);
+/// - strict Hashline `[PATH#TAG]` patch verification rejecting smuggling and destructive commands.
+pub(super) fn permits_armed_plan_write(
+    allowed_plan_write_path: &str,
+    armed_session_id: SessionId,
+    armed_branch_id: BranchId,
+    invocation: &oms_contracts::ToolInvocation,
+) -> Result<(), MiddlewareError> {
+    if invocation.session_id != armed_session_id || invocation.branch_id != armed_branch_id {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: invocation.tool_id.clone(),
+            reason:
+                "prewalk plan write denied: invocation session/branch does not match armed prewalk session"
+                    .to_owned(),
+        });
+    }
+
+    let expected_subpath = validate_allowed_plan_path(allowed_plan_write_path)?;
+
+    if is_destructive_tool_id(&invocation.tool_id) {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: invocation.tool_id.clone(),
+            reason:
+                "deleting, removing, renaming, or truncating files is forbidden during Prewalk planning"
+                    .to_owned(),
+        });
+    }
+
+    verify_prewalk_granted_capabilities(
+        allowed_plan_write_path,
+        &expected_subpath,
+        &invocation.granted_capabilities,
+    )?;
+
+    let Some(args_obj) = invocation.arguments_json.as_object() else {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: invocation.tool_id.clone(),
+            reason:
+                "write tool arguments must be a JSON object targeting the exact allowed plan file"
+                    .to_owned(),
+        });
+    };
+
+    validate_write_arguments(args_obj)?;
+
+    let is_local_url = allowed_plan_write_path.starts_with(LOCAL_PLAN_SCHEME);
+    let arg_root_handle = match args_obj.get("root_handle") {
+        Some(serde_json::Value::String(raw)) => {
+            let parsed = ResourceHandleId::new(raw.clone()).map_err(|err| {
+                MiddlewareError::PlanSandboxViolation {
+                    target: raw.clone(),
+                    reason: err.to_string(),
+                }
+            })?;
+            if is_local_url && parsed.as_str().eq_ignore_ascii_case("workspace") {
+                return Err(MiddlewareError::PlanSandboxViolation {
+                    target: raw.clone(),
+                    reason:
+                        "root_handle `workspace` is read-only during Prewalk planning for `local://` plan files"
+                            .to_owned(),
+                });
+            }
+            Some(parsed)
+        }
+        Some(serde_json::Value::Null) | None => None,
+        Some(_) => {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: "root_handle".to_owned(),
+                reason: "argument `root_handle` must be a string".to_owned(),
+            });
+        }
+    };
+
+    let mut verified_any = false;
+
+    for path_key in PATH_ARG_KEYS {
+        if let Some(raw_val) = args_obj.get(*path_key) {
+            let Some(raw_path) = raw_val.as_str() else {
+                return Err(MiddlewareError::PlanSandboxViolation {
+                    target: (*path_key).to_owned(),
+                    reason: format!("argument `{path_key}` must be a string"),
+                });
+            };
+            verify_target_matches_allowed(
+                raw_path,
+                allowed_plan_write_path,
+                arg_root_handle.as_ref(),
+            )?;
+            verified_any = true;
+        }
+    }
+
+    if let Some(patch_val) = args_obj.get("patch") {
+        let Some(patch_text) = patch_val.as_str() else {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: "patch".to_owned(),
+                reason: "argument `patch` must be a string".to_owned(),
+            });
+        };
+        let patch_targets = extract_hashline_patch_targets(patch_text)?;
+        for target in patch_targets {
+            verify_target_matches_allowed(
+                &target,
+                allowed_plan_write_path,
+                arg_root_handle.as_ref(),
+            )?;
+            verified_any = true;
+        }
+    }
+
+    if !verified_any {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: invocation.tool_id.clone(),
+            reason: format!(
+                "write tool `{}` did not declare a confined target matching `{allowed_plan_write_path}`",
+                invocation.tool_id
+            ),
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_allowed_plan_path(allowed: &str) -> Result<RelativeResourcePath, MiddlewareError> {
+    if allowed.is_empty()
+        || allowed.trim() != allowed
+        || allowed
+            .bytes()
+            .any(|byte| byte == 0 || byte < 0x20 || byte == 0x7f)
+        || allowed.ends_with('/')
+        || allowed.ends_with('\\')
+    {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: allowed.to_owned(),
+            reason: "configured allowed_plan_write_path is malformed".to_owned(),
+        });
+    }
+
+    if let Some(local_rest) = allowed.strip_prefix(LOCAL_PLAN_SCHEME) {
+        if local_rest.contains('/')
+            || local_rest.contains('\\')
+            || local_rest.contains("..")
+            || local_rest.contains(':')
+        {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: allowed.to_owned(),
+                reason: "configured local:// allowed_plan_write_path must be a single filename"
+                    .to_owned(),
+            });
+        }
+        return RelativeResourcePath::parse(local_rest).map_err(|err| {
+            MiddlewareError::PlanSandboxViolation {
+                target: allowed.to_owned(),
+                reason: err.to_string(),
+            }
+        });
+    }
+
+    if allowed.contains("://") || has_dot_or_parent_segment(allowed) {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: allowed.to_owned(),
+            reason:
+                "configured allowed_plan_write_path must not use unsupported schemes or traversal"
+                    .to_owned(),
+        });
+    }
+
+    let candidate = Path::new(allowed);
+    if candidate.is_absolute() {
+        let file_name = candidate
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| MiddlewareError::PlanSandboxViolation {
+                target: allowed.to_owned(),
+                reason: "configured absolute allowed_plan_write_path must end in a valid filename"
+                    .to_owned(),
+            })?;
+        RelativeResourcePath::parse(file_name).map_err(|err| {
+            MiddlewareError::PlanSandboxViolation {
+                target: allowed.to_owned(),
+                reason: err.to_string(),
+            }
+        })
+    } else {
+        RelativeResourcePath::parse(allowed).map_err(|err| MiddlewareError::PlanSandboxViolation {
+            target: allowed.to_owned(),
+            reason: err.to_string(),
+        })
+    }
+}
+
+fn verify_prewalk_granted_capabilities(
+    allowed_plan_write_path: &str,
+    expected_subpath: &RelativeResourcePath,
+    capabilities: &[CapabilitySpec],
+) -> Result<(), MiddlewareError> {
+    let forbid_workspace_handle = allowed_plan_write_path.starts_with(LOCAL_PLAN_SCHEME)
+        || Path::new(allowed_plan_write_path).is_absolute();
+    for capability in capabilities {
+        match capability {
+            CapabilitySpec::FsRead { .. }
+            | CapabilitySpec::SessionRead { .. }
+            | CapabilitySpec::ArtifactRead { .. } => {}
+            CapabilitySpec::FsWrite {
+                root_handle,
+                subpath,
+                ..
+            } => {
+                if forbid_workspace_handle && root_handle.as_str().eq_ignore_ascii_case("workspace")
+                {
+                    return Err(MiddlewareError::PlanSandboxViolation {
+                        target: root_handle.to_string(),
+                        reason:
+                            "FsWrite capability targeting `workspace` is forbidden during Prewalk planning"
+                                .to_owned(),
+                    });
+                }
+                if subpath.as_ref() != Some(expected_subpath) {
+                    let actual = subpath
+                        .as_ref()
+                        .map_or_else(|| "<entire root>".to_owned(), ToString::to_string);
+                    return Err(MiddlewareError::PlanSandboxViolation {
+                        target: actual,
+                        reason: format!(
+                            "FsWrite capability must be narrowed to exact plan path `{expected_subpath}`"
+                        ),
+                    });
+                }
+            }
+            CapabilitySpec::SessionAppend { .. }
+            | CapabilitySpec::ProcessSpawn { .. }
+            | CapabilitySpec::NetworkConnect { .. }
+            | CapabilitySpec::SecretUse { .. }
+            | CapabilitySpec::Delegate { .. } => {
+                return Err(MiddlewareError::PlanSandboxViolation {
+                    target: format!("{capability:?}"),
+                    reason: "non-sandbox capability is forbidden during Prewalk planning"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_target_matches_allowed(
+    raw_target: &str,
+    allowed: &str,
+    arg_root_handle: Option<&ResourceHandleId>,
+) -> Result<(), MiddlewareError> {
+    if raw_target.is_empty()
+        || raw_target.trim() != raw_target
+        || raw_target
+            .bytes()
+            .any(|byte| byte == 0 || byte < 0x20 || byte == 0x7f)
+        || raw_target.ends_with('/')
+        || raw_target.ends_with('\\')
+        || has_dot_or_parent_segment(raw_target)
+    {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: raw_target.to_owned(),
+            reason: "target path contains invalid characters or traversal segments".to_owned(),
+        });
+    }
+
+    if let Some(allowed_local_file) = allowed.strip_prefix(LOCAL_PLAN_SCHEME) {
+        if raw_target == allowed {
+            return Ok(());
+        }
+        if arg_root_handle.is_some() && raw_target == allowed_local_file {
+            return Ok(());
+        }
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: raw_target.to_owned(),
+            reason: format!(
+                "only the exact active Prewalk plan file `{allowed}` is writable during Armed phase"
+            ),
+        });
+    }
+
+    if raw_target == allowed {
+        Ok(())
+    } else {
+        Err(MiddlewareError::PlanSandboxViolation {
+            target: raw_target.to_owned(),
+            reason: format!(
+                "only the exact active Prewalk plan file `{allowed}` is writable during Armed phase"
+            ),
+        })
+    }
+}
+
+fn has_dot_or_parent_segment(raw: &str) -> bool {
+    let without_scheme = raw.strip_prefix(LOCAL_PLAN_SCHEME).unwrap_or(raw);
+    without_scheme
+        .split(['/', '\\'])
+        .any(|seg| seg == "." || seg == "..")
+}
+
+/// Construct the R16 [`AuthorizationBinding`] pinning a submitted Prewalk plan artifact's
+/// exact [`ContentDigest`], `(session_id, branch_id)`, and live security epochs.
+pub(super) fn build_prewalk_approval_binding(
+    module_digest: ArtifactDigest,
+    artifact: &PrewalkArtifact,
+    session_id: SessionId,
+    branch_id: BranchId,
+    logical_call_id: LogicalCallId,
+    epochs: PlanApprovalEpochs,
+) -> AuthorizationBinding {
+    AuthorizationBinding {
+        module_digest,
+        tool_id: PREWALK_APPROVAL_TOOL_ID.to_owned(),
+        finalized_op_digest: artifact.content_digest.clone(),
+        resolved_resource_ids: Vec::new(),
+        logical_call_id,
+        session_id,
+        branch_id,
+        lease_epoch: epochs.lease_epoch,
+        policy_epoch: epochs.policy_epoch,
+        capability_epoch: epochs.capability_epoch,
+    }
+}
+
+/// Construct an R16 [`ApprovalRequest`] for delivery over [`oms_sdk::TrustedApprovalChannel`].
+pub(super) fn build_prewalk_approval_request(
+    proposal_id: &str,
+    artifact: &PrewalkArtifact,
+    session_id: SessionId,
+    expected_binding: &AuthorizationBinding,
+) -> ApprovalRequest {
+    ApprovalRequest {
+        approval_id: proposal_id.to_owned(),
+        severity: ApprovalSeverity::Medium,
+        summary: format!(
+            "Approve Prewalk handoff for `{}` ({}) [{} step(s), sha256:{}]",
+            artifact.title,
+            artifact.plan_url,
+            artifact.checklist_items.len(),
+            artifact.content_digest.as_hex()
+        ),
+        requested_capabilities: vec![CapabilitySpec::SessionAppend {
+            session_scope: Some(session_id),
+        }],
+        binding: expected_binding.clone(),
+        speculation_class: SpeculationClass::None,
+    }
+}
+
+/// Verify an R16 [`ApprovalDecision`] and expected [`ContentDigest`] fail-closed before
+/// permitting `PlanReady -> HandedOff` under [`crate::PrewalkApprovalPolicy::RequireValidation`].
+pub(super) fn verify_prewalk_approval_decision(
+    expected_digest: &ContentDigest,
+    artifact: &PrewalkArtifact,
+    expected_binding: &AuthorizationBinding,
+    session_id: SessionId,
+    branch_id: BranchId,
+    decision: &ApprovalDecision,
+    live_epochs: PlanApprovalEpochs,
+) -> Result<(), MiddlewareError> {
+    if &artifact.content_digest != expected_digest {
+        return Err(MiddlewareError::PlanApprovalRejected {
+            reason:
+                "prewalk plan digest mismatch: plan artifact changed before handoff approval (TOCTOU rejected)"
+                    .to_owned(),
+        });
+    }
+
+    let binding = match decision {
+        ApprovalDecision::ApprovedOnce { binding, .. } => binding,
+        ApprovalDecision::ApprovedForScope { binding, scope, .. } => {
+            match scope {
+                ExecutionContextScope::Session {
+                    session_id: scope_session,
+                    branch_id: scope_branch,
+                } => {
+                    if *scope_session != session_id || *scope_branch != branch_id {
+                        return Err(MiddlewareError::PlanApprovalRejected {
+                            reason:
+                                "ApprovedForScope session/branch does not match pending prewalk plan"
+                                    .to_owned(),
+                        });
+                    }
+                }
+                ExecutionContextScope::UserGlobal
+                | ExecutionContextScope::Profile { .. }
+                | ExecutionContextScope::Project { .. } => {
+                    return Err(MiddlewareError::PlanApprovalRejected {
+                        reason: format!(
+                            "ApprovedForScope for prewalk handoff requires exact Session scope, got `{}`",
+                            scope.scope_key()
+                        ),
+                    });
+                }
+            }
+            binding
+        }
+        ApprovalDecision::Denied { reason, .. } => {
+            return Err(MiddlewareError::PlanApprovalRejected {
+                reason: format!("trusted approval channel denied prewalk handoff: {reason}"),
+            });
+        }
+    };
+
+    if binding != expected_binding {
+        return Err(MiddlewareError::PlanApprovalRejected {
+            reason:
+                "prewalk approval binding does not match pending plan digest, identity, or epochs"
+                    .to_owned(),
+        });
+    }
+    if binding.finalized_op_digest != artifact.content_digest {
+        return Err(MiddlewareError::PlanApprovalRejected {
+            reason: "prewalk approval finalized_op_digest does not match plan content digest"
+                .to_owned(),
+        });
+    }
+    if binding.session_id != session_id || binding.branch_id != branch_id {
+        return Err(MiddlewareError::PlanApprovalRejected {
+            reason: "prewalk approval binding session/branch does not match pending plan"
+                .to_owned(),
+        });
+    }
+    if binding.lease_epoch != live_epochs.lease_epoch
+        || binding.policy_epoch != live_epochs.policy_epoch
+        || binding.capability_epoch != live_epochs.capability_epoch
+    {
+        return Err(MiddlewareError::PlanApprovalRejected {
+            reason: "prewalk approval binding epochs are stale relative to live security epochs"
+                .to_owned(),
+        });
+    }
+
+    Ok(())
+}

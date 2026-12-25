@@ -15,11 +15,11 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ArtifactDigest, BlobRef, BranchId, CanonicalMessage, CapabilitySpec, ContentBlock,
-    ExecutionContextScope, ExecutionOwner, LogicalCallId, MessageRole, MiddlewareProposal,
-    ModuleId, ModuleIdentity, ModuleTransport, PromptRegion, PublisherId, ResourceHandleId,
-    SessionId, SpanRange, StoreTrustRootId, TargetTriple, ThinkingEffort, ToolCallSpec,
-    ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ApprovalDecision, ArtifactDigest, BlobRef, BranchId, CanonicalMessage, CapabilitySpec,
+    ContentBlock, ExecutionContextScope, ExecutionOwner, LogicalCallId, MessageRole,
+    MiddlewareProposal, ModuleId, ModuleIdentity, ModuleTransport, PromptRegion, PublisherId,
+    ResourceHandleId, SessionId, SpanRange, StoreTrustRootId, TargetTriple, ThinkingEffort,
+    ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
 };
 use oms_middleware_core::{
     AgentMode, AutoPrewalkPolicy, BoardWriteGuardConfig, BoardWriteGuardMiddleware,
@@ -29,16 +29,17 @@ use oms_middleware_core::{
     HeuristicPrewalkClassifier, IMAGE_REMOVED_NOTICE, InterruptMode, LoopCommandOutcome,
     LoopConditionEvaluator, LoopConditionKind, LoopConditionSpec, LoopConfig, LoopController,
     LoopLimit, LoopStepDecision, LoopStopReason, LspWritethroughConfig, LspWritethroughMiddleware,
-    MICROS_PER_USD, MODULE_ID, MiddlewareError, PostEditDiagnostic, PostEditDiagnosticSeverity,
-    PostEditDiagnosticsHook, PostEditDiagnosticsReport, PostEditFileTarget, PrewalkApprovalPolicy,
-    PrewalkAutoOutcome, PrewalkClassificationDecision, PrewalkClassificationInput,
-    PrewalkComplexityClassifier, PrewalkConfig, PrewalkController, PrewalkPhase, PrewalkRoute,
-    PrewalkSubmitOutcome, PrewalkTargetModel, RepeatMode, SUPERSEDED_READ_NOTICE, ShakeCompaction,
-    ShakeEdit, ShakeMode, ShakeModeRequest, THINKING_REMOVED_NOTICE, TtsrAction, TtsrGlobMatcher,
-    TtsrJudgeRequest, TtsrJudgeVerdict, TtsrLimits, TtsrPatternKind, TtsrRuleEngine, TtsrRuleJudge,
-    TtsrRuleSpec, TtsrStreamContext, TtsrStreamSource, TurfBlockKind, TurfWriteDecision,
-    TurfWriteGuardHook, TurfWriteRequest, USELESS_RESULT_NOTICE, fits_hysteresis_budget,
-    format_usd_micros, parse_duration_ms, parse_loop_command, parse_usd_micros,
+    MICROS_PER_USD, MODULE_ID, MiddlewareError, PlanApprovalEpochs, PostEditDiagnostic,
+    PostEditDiagnosticSeverity, PostEditDiagnosticsHook, PostEditDiagnosticsReport,
+    PostEditFileTarget, PrewalkApprovalPolicy, PrewalkAutoOutcome, PrewalkClassificationDecision,
+    PrewalkClassificationInput, PrewalkComplexityClassifier, PrewalkConfig, PrewalkController,
+    PrewalkPhase, PrewalkRoute, PrewalkSubmitOutcome, PrewalkTargetModel, RepeatMode,
+    SUPERSEDED_READ_NOTICE, ShakeCompaction, ShakeEdit, ShakeMode, ShakeModeRequest,
+    THINKING_REMOVED_NOTICE, TtsrAction, TtsrGlobMatcher, TtsrJudgeRequest, TtsrJudgeVerdict,
+    TtsrLimits, TtsrPatternKind, TtsrRuleEngine, TtsrRuleJudge, TtsrRuleSpec, TtsrStreamContext,
+    TtsrStreamSource, TurfBlockKind, TurfWriteDecision, TurfWriteGuardHook, TurfWriteRequest,
+    USELESS_RESULT_NOTICE, fits_hysteresis_budget, format_usd_micros, parse_duration_ms,
+    parse_loop_command, parse_usd_micros,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, FixedClock, Middleware, ProgressReporter,
@@ -1244,7 +1245,13 @@ async fn prewalk_controller_blocks_writes_during_planning_and_hands_off_after_va
     .unwrap();
 
     prewalk
-        .arm(Some(planner.clone()), editor.clone(), 1_000)
+        .arm(
+            SessionId::initial(),
+            BranchId::initial(),
+            Some(planner.clone()),
+            editor.clone(),
+            1_000,
+        )
         .unwrap();
     assert!(matches!(prewalk.phase(), PrewalkPhase::Armed { .. }));
 
@@ -1300,10 +1307,9 @@ async fn prewalk_controller_blocks_writes_during_planning_and_hands_off_after_va
     let submitted = prewalk
         .submit_plan_artifact(None, "local://feature-plan.md", plan_md, 1_200)
         .unwrap();
-    assert!(matches!(
-        submitted,
-        PrewalkSubmitOutcome::AwaitingApproval(_)
-    ));
+    let PrewalkSubmitOutcome::AwaitingApproval(artifact) = submitted else {
+        panic!("expected AwaitingApproval under RequireValidation");
+    };
 
     // Frozen PlanReady denies even plan file writes until approved!
     assert!(matches!(
@@ -1317,8 +1323,20 @@ async fn prewalk_controller_blocks_writes_during_planning_and_hands_off_after_va
         MiddlewareProposal::DenyEffect { .. }
     ));
 
-    // Approving handoff transitions to edit model and unblocks workspace edits!
-    let handoff = prewalk.approve_handoff(1_300).unwrap();
+    // Approving handoff with matching ContentDigest and R16 ApprovalDecision unblocks workspace edits!
+    let approval_req = prewalk.pending_approval_request().unwrap();
+    let decision = ApprovalDecision::ApprovedOnce {
+        binding: approval_req.binding,
+        decided_at_unix_ms: 1_300,
+    };
+    let handoff = prewalk
+        .approve_handoff(
+            &artifact.content_digest,
+            &decision,
+            PlanApprovalEpochs::default(),
+            1_300,
+        )
+        .unwrap();
     assert_eq!(handoff.switch_to_model, editor);
     assert_eq!(handoff.next_mode, AgentMode::Normal);
     assert!(!handoff.auto_approved_by_plan_yolo);
@@ -1336,7 +1354,13 @@ async fn prewalk_controller_blocks_writes_during_planning_and_hands_off_after_va
 
     // One-shot guarantee: cannot re-arm while HandedOff until reset_for_new_session!
     assert!(matches!(
-        prewalk.arm(Some(planner.clone()), editor, 1_400),
+        prewalk.arm(
+            SessionId::initial(),
+            BranchId::initial(),
+            Some(planner.clone()),
+            editor,
+            1_400
+        ),
         Err(MiddlewareError::InvalidLifecycleTransition { .. })
     ));
     assert_eq!(prewalk.reset_for_new_session(), Some(planner));
@@ -1405,7 +1429,14 @@ async fn prewalk_plan_yolo_auto_approves_and_classifier_routes_tasks() {
     let editor = PrewalkTargetModel::new("sonnet", Some("anthropic".to_owned()), None).unwrap();
 
     let auto_out = yolo
-        .classify_and_maybe_arm(&refactor_input, Some(planner), editor.clone(), 5_000)
+        .classify_and_maybe_arm(
+            SessionId::initial(),
+            BranchId::initial(),
+            &refactor_input,
+            Some(planner),
+            editor.clone(),
+            5_000,
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -1973,7 +2004,13 @@ async fn prewalk_enforces_offline_provider_guard_nudge_cap_and_suggest_policy() 
 
     // Cross-provider handoff rejected in offline mode.
     assert!(matches!(
-        offline.arm(Some(anth.clone()), oai, 100),
+        offline.arm(
+            SessionId::initial(),
+            BranchId::initial(),
+            Some(anth.clone()),
+            oai,
+            100
+        ),
         Err(MiddlewareError::InvalidConstraint(_))
     ));
 
@@ -1986,14 +2023,29 @@ async fn prewalk_enforces_offline_provider_guard_nudge_cap_and_suggest_policy() 
     let same_provider =
         PrewalkTargetModel::new("sonnet", Some("anthropic".to_owned()), None).unwrap();
     let suggested = offline
-        .classify_and_maybe_arm(&input, Some(anth.clone()), same_provider.clone(), 200)
+        .classify_and_maybe_arm(
+            SessionId::initial(),
+            BranchId::initial(),
+            &input,
+            Some(anth.clone()),
+            same_provider.clone(),
+            200,
+        )
         .await
         .unwrap();
     assert!(matches!(suggested, PrewalkAutoOutcome::Suggested { .. }));
     assert_eq!(offline.phase(), PrewalkPhase::Idle);
 
     // Explicit arm allows bounded nudges (1 plan + 2 continue = 3 total, then None).
-    offline.arm(Some(anth), same_provider, 300).unwrap();
+    offline
+        .arm(
+            SessionId::initial(),
+            BranchId::initial(),
+            Some(anth),
+            same_provider,
+            300,
+        )
+        .unwrap();
     assert!(offline.next_planning_nudge().is_some());
     assert!(offline.next_planning_nudge().is_some());
     assert!(offline.next_planning_nudge().is_some());

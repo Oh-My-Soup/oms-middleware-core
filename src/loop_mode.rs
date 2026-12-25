@@ -96,6 +96,11 @@ impl LoopConditionSpec {
                 "loop condition command must not contain NUL bytes".to_owned(),
             ));
         }
+        if timeout_ms == 0 || timeout_ms > MAX_LOOP_DURATION_MS {
+            return Err(MiddlewareError::InvalidLoopCommand(format!(
+                "loop condition timeout_ms must be within 1..={MAX_LOOP_DURATION_MS}"
+            )));
+        }
         Ok(Self {
             kind,
             command: trimmed.to_owned(),
@@ -378,6 +383,51 @@ impl LoopInnerState {
             (None, None) => None,
         }
     }
+
+    fn check_limits_locked(&mut self, now_unix_ms: u64) -> Option<LoopStopReason> {
+        if !self.active {
+            return Some(
+                self.stop_reason
+                    .clone()
+                    .unwrap_or(LoopStopReason::CancelledByUser),
+            );
+        }
+
+        let elapsed_ms = now_unix_ms.saturating_sub(self.started_at_unix_ms);
+        if let Some(limit_ms) = self.effective_duration_limit_ms() {
+            if elapsed_ms >= limit_ms {
+                let reason = LoopStopReason::DurationExpired {
+                    elapsed_ms,
+                    limit_ms,
+                };
+                self.active = false;
+                self.stop_reason = Some(reason.clone());
+                return Some(reason);
+            }
+        }
+
+        if let Some(LoopLimit::Iterations { max_iterations }) = self.config.limit {
+            if self.completed_iterations >= max_iterations {
+                let reason = LoopStopReason::IterationLimitReached {
+                    completed_iterations: self.completed_iterations,
+                };
+                self.active = false;
+                self.stop_reason = Some(reason.clone());
+                return Some(reason);
+            }
+        }
+
+        if self.completed_iterations >= self.config.hard_max_iterations {
+            let reason = LoopStopReason::HardIterationCapReached {
+                completed_iterations: self.completed_iterations,
+            };
+            self.active = false;
+            self.stop_reason = Some(reason.clone());
+            return Some(reason);
+        }
+
+        None
+    }
 }
 
 /// Bounded `/loop` controller enforcing iteration caps, wall-clock deadlines, and
@@ -492,48 +542,9 @@ impl LoopController {
                     },
                 };
             };
-            if !guard.active {
-                return LoopStepDecision::Stop {
-                    reason: guard
-                        .stop_reason
-                        .clone()
-                        .unwrap_or(LoopStopReason::CancelledByUser),
-                };
-            }
-
-            let elapsed_ms = now_unix_ms.saturating_sub(guard.started_at_unix_ms);
-            if let Some(limit_ms) = guard.effective_duration_limit_ms() {
-                if elapsed_ms >= limit_ms {
-                    let reason = LoopStopReason::DurationExpired {
-                        elapsed_ms,
-                        limit_ms,
-                    };
-                    guard.active = false;
-                    guard.stop_reason = Some(reason.clone());
-                    return LoopStepDecision::Stop { reason };
-                }
-            }
-
-            if let Some(LoopLimit::Iterations { max_iterations }) = guard.config.limit {
-                if guard.completed_iterations >= max_iterations {
-                    let reason = LoopStopReason::IterationLimitReached {
-                        completed_iterations: guard.completed_iterations,
-                    };
-                    guard.active = false;
-                    guard.stop_reason = Some(reason.clone());
-                    return LoopStepDecision::Stop { reason };
-                }
-            }
-
-            if guard.completed_iterations >= guard.config.hard_max_iterations {
-                let reason = LoopStopReason::HardIterationCapReached {
-                    completed_iterations: guard.completed_iterations,
-                };
-                guard.active = false;
-                guard.stop_reason = Some(reason.clone());
+            if let Some(reason) = guard.check_limits_locked(now_unix_ms) {
                 return LoopStepDecision::Stop { reason };
             }
-
             guard.config.condition.clone()
         };
 
@@ -582,7 +593,8 @@ impl LoopController {
             }
         }
 
-        // Phase 3: re-verify state and commit iteration counter.
+        // Phase 3: re-verify active state AND hard iteration/duration bounds atomically
+        // before committing the iteration counter (TOCTOU-free across concurrent callers).
         let Ok(mut guard) = self.state.write() else {
             return LoopStepDecision::Stop {
                 reason: LoopStopReason::ConditionError {
@@ -590,13 +602,8 @@ impl LoopController {
                 },
             };
         };
-        if !guard.active {
-            return LoopStepDecision::Stop {
-                reason: guard
-                    .stop_reason
-                    .clone()
-                    .unwrap_or(LoopStopReason::CancelledByUser),
-            };
+        if let Some(reason) = guard.check_limits_locked(now_unix_ms) {
+            return LoopStepDecision::Stop { reason };
         }
         guard.completed_iterations = guard.completed_iterations.saturating_add(1);
         let iteration = guard.completed_iterations;

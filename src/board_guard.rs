@@ -11,14 +11,17 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    BlobRef, BranchId, CapabilitySpec, ContentDigest, ExecutionContextScope, LogicalCallId,
-    MiddlewareProposal, ModuleIdentity, PromptContribution, PromptRegion, SchedulingClass,
-    SessionId, ToolInvocation, TrustClass, TurnId,
+    BlobRef, BranchId, ContentDigest, ExecutionContextScope, LogicalCallId, MiddlewareProposal,
+    ModuleIdentity, PromptContribution, PromptRegion, SchedulingClass, SessionId, ToolInvocation,
+    TrustClass, TurnId,
 };
 use oms_sdk::{Middleware, SdkError};
 use serde::{Deserialize, Serialize};
 
-use crate::path_extract::extract_paths_from_json;
+use crate::{
+    path_extract::{extract_paths_from_json_checked, has_unresolved_parent_traversal},
+    tool_class::classify_tool_invocation,
+};
 
 /// Default scope prefix prepended to extracted file paths (matches `oms-tool-board`).
 pub const DEFAULT_BOARD_SCOPE_PREFIX: &str = "file:";
@@ -286,39 +289,32 @@ impl BoardWriteGuardMiddleware {
             .and_then(|guard| guard.rendered_blobs.get(blob_ref.as_str()).cloned())
     }
 
-    fn classify_invocation(&self, invocation: &ToolInvocation) -> SchedulingClass {
-        let mut class = self
-            .state
-            .read()
-            .ok()
-            .and_then(|guard| guard.tool_classes.get(&invocation.tool_id).copied())
-            .unwrap_or(SchedulingClass::Read);
+    fn build_target_scopes(
+        &self,
+        invocation: &ToolInvocation,
+        class: SchedulingClass,
+    ) -> Vec<String> {
+        let extracted = extract_paths_from_json_checked(&invocation.arguments_json);
+        let mut scopes = BTreeSet::new();
+        let mut needs_fallback = class == SchedulingClass::Exec
+            || extracted.truncated
+            || extracted.has_invalid_path
+            || extracted.paths.is_empty();
 
-        // Upgrade class whenever mutating or exec capabilities are granted (anti-spoofing).
-        for capability in &invocation.granted_capabilities {
-            let cap_class = capability_scheduling_class(capability);
-            if class_rank(cap_class) > class_rank(class) {
-                class = cap_class;
+        for path in extracted.paths {
+            if has_unresolved_parent_traversal(&path) {
+                needs_fallback = true;
             }
+            // Always prepend `scope_prefix` so untrusted arguments cannot spoof Board namespaces
+            // (e.g. `agent:...`) or omit `file:` on Windows drive paths (`C:/...`).
+            scopes.insert(format!("{}{path}", self.config.scope_prefix));
         }
-        class
-    }
 
-    fn build_target_scopes(&self, invocation: &ToolInvocation) -> Vec<String> {
-        let paths = extract_paths_from_json(&invocation.arguments_json);
-        if paths.is_empty() {
-            return vec![self.config.fallback_scope_when_unknown.clone()];
+        if needs_fallback {
+            scopes.insert(self.config.fallback_scope_when_unknown.clone());
         }
-        paths
-            .into_iter()
-            .map(|path| {
-                if path.contains(':') {
-                    path
-                } else {
-                    format!("{}{path}", self.config.scope_prefix)
-                }
-            })
-            .collect()
+
+        scopes.into_iter().collect()
     }
 }
 
@@ -332,12 +328,18 @@ impl Middleware for BoardWriteGuardMiddleware {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<MiddlewareProposal, SdkError> {
-        let class = self.classify_invocation(invocation);
+        let class = {
+            let guard = self
+                .state
+                .read()
+                .map_err(|_| SdkError::Internal("board write-guard lock poisoned".into()))?;
+            classify_tool_invocation(&guard.tool_classes, invocation)
+        };
         if class == SchedulingClass::Read {
             return Ok(MiddlewareProposal::AllowUnchanged);
         }
 
-        let target_scopes = self.build_target_scopes(invocation);
+        let target_scopes = self.build_target_scopes(invocation, class);
         let request = TurfWriteRequest {
             session_id: invocation.session_id,
             branch_id: invocation.branch_id,
@@ -460,41 +462,6 @@ impl Middleware for BoardWriteGuardMiddleware {
         });
         Ok(matching)
     }
-}
-
-const fn class_rank(class: SchedulingClass) -> u8 {
-    match class {
-        SchedulingClass::Read => 0,
-        SchedulingClass::Write => 1,
-        SchedulingClass::Exec => 2,
-    }
-}
-
-fn capability_scheduling_class(root: &CapabilitySpec) -> SchedulingClass {
-    let mut class = SchedulingClass::Read;
-    let mut pending = vec![root];
-    while let Some(cap) = pending.pop() {
-        match cap {
-            CapabilitySpec::FsRead { .. }
-            | CapabilitySpec::SessionRead { .. }
-            | CapabilitySpec::ArtifactRead { .. } => {}
-            CapabilitySpec::FsWrite { .. } | CapabilitySpec::SessionAppend { .. } => {
-                if class_rank(SchedulingClass::Write) > class_rank(class) {
-                    class = SchedulingClass::Write;
-                }
-            }
-            CapabilitySpec::ProcessSpawn { .. }
-            | CapabilitySpec::NetworkConnect { .. }
-            | CapabilitySpec::SecretUse { .. } => return SchedulingClass::Exec,
-            CapabilitySpec::Delegate { delegatable, .. } => {
-                if delegatable.is_empty() {
-                    return SchedulingClass::Exec;
-                }
-                pending.extend(delegatable);
-            }
-        }
-    }
-    class
 }
 
 fn enqueue_bounded_guard_contribution(
