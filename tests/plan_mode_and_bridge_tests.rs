@@ -9,7 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -29,12 +29,13 @@ use oms_middleware_core::{
     HandoffCompaction, HandoffConfig, HandoffHookInput, HandoffHookOutcome, HandoffMode,
     HandoffPlanRequest, LOCAL_PLAN_ALIAS_URL, LocalHandoffRequest, MAX_AUTOSAVE_CANDIDATES,
     MAX_PLAN_CONTENT_BYTES, MAX_PLAN_FEEDBACK_BYTES, MAX_PLAN_REVISIONS, MAX_PLAN_SLUG_LEN,
-    MODULE_ID, MiddlewareError, ModeGateMiddleware, ModelSelectionSnapshot, PlanApprovalEpochs,
-    PlanAutosavePayload, PlanCompactionProtection, PlanHeading, PlanModeSettings, PlanModeState,
-    PlanModelTransition, PlanReviewLiveContext, PlanReviewOutcome, PlanSandbox, PlanSlug,
-    PlanThinkingEffort, ResolvedPlanModel, ShakeCompaction, ShakeRequest,
-    SubmitPlanProposalRequest, autosave_candidate_path, autosave_relative_path,
-    fits_hysteresis_budget, resolve_plan_title, sanitize_autosave_slug, strip_inline_markdown,
+    MAX_PLAN_TITLE_LEN, MODULE_ID, MiddlewareError, ModeGateMiddleware, ModelSelectionSnapshot,
+    PlanApprovalEpochs, PlanAutosavePayload, PlanCompactionProtection, PlanHeading,
+    PlanModeSettings, PlanModeState, PlanModelTransition, PlanProposal, PlanReviewLiveContext,
+    PlanReviewOutcome, PlanSandbox, PlanSlug, PlanThinkingEffort, ResolvedPlanModel,
+    ShakeCompaction, ShakeRequest, SubmitPlanProposalRequest, autosave_candidate_path,
+    autosave_relative_path, fits_hysteresis_budget, resolve_plan_title, sanitize_autosave_slug,
+    strip_inline_markdown,
 };
 use oms_platform_user::canonicalize as platform_canonicalize;
 use oms_sdk::{Middleware, SdkError, TrustedApprovalChannel};
@@ -249,6 +250,62 @@ impl TrustedApprovalChannel for MutatingApprovalChannel {
             decided_at_unix_ms: self.decided_at_unix_ms,
         })
     }
+}
+
+/// Denies the request, but runs `before_answer` first, so that the plan can change in the
+/// meantime.
+struct LateDenialChannel<'gate> {
+    before_answer: Box<dyn Fn() + Send + Sync + 'gate>,
+    hard_denial: bool,
+}
+
+#[async_trait]
+impl TrustedApprovalChannel for LateDenialChannel<'_> {
+    async fn request_approval(&self, _req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
+        (self.before_answer)();
+        Ok(ApprovalDecision::Denied {
+            reason: "Denied the first proposal".to_owned(),
+            hard_denial: self.hard_denial,
+            decided_at_unix_ms: 1_700_000_009_000,
+        })
+    }
+}
+
+/// Enters Plan Mode and submits a plan that always has the same slug, text and revision.
+fn propose_same_plan(
+    gate: &ModeGateMiddleware,
+    sandbox: &PlanSandbox,
+    session: u64,
+    branch: u64,
+    call: u64,
+    lease: u64,
+) -> PlanProposal {
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id: SessionId::new(session),
+        branch_id: BranchId::new(branch),
+        sandbox: sandbox.clone(),
+        entered_at_unix_ms: 1_700_000_000_000,
+        current_model: None,
+        resolved_plan_model: None,
+        is_streaming: false,
+    })
+    .unwrap();
+    gate.submit_plan_proposal(SubmitPlanProposalRequest {
+        session_id: SessionId::new(session),
+        branch_id: BranchId::new(branch),
+        turn_id: TurnId::new(1),
+        logical_call_id: LogicalCallId::new(call),
+        module_digest: ArtifactDigest::sha256_of(b"mod"),
+        supplied_title: None,
+        content: "# Auth\n\nSame text.".to_owned(),
+        submitted_at_unix_ms: 1_700_000_001_000,
+        epochs: PlanApprovalEpochs::new(
+            LeaseEpoch::new(lease),
+            PolicyEpoch::new(1),
+            CapabilityEpoch::new(1),
+        ),
+    })
+    .unwrap()
 }
 
 // ============================================================================
@@ -729,6 +786,88 @@ async fn plan_mode_reject_with_feedback_loops_back_to_planning_and_hard_denial_c
             deferred: false,
         }
     );
+}
+
+#[tokio::test]
+async fn late_denial_is_not_applied_to_a_later_proposal_with_the_same_text() {
+    let temp = TempDirGuard::new("late-denial");
+    let workspace_dir = temp.path().join("workspace");
+    let plan_dir = temp.path().join("plans");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::create_dir_all(&plan_dir).unwrap();
+    let sandbox = PlanSandbox::with_default_handle(
+        &plan_dir,
+        &workspace_dir,
+        PlanSlug::parse("auth").unwrap(),
+    )
+    .unwrap();
+
+    // The first proposal is session 1, branch 1, call 1, lease 1.
+    let later_proposals = [(2, 1, 1, 1), (1, 2, 1, 1), (1, 1, 2, 1), (1, 1, 1, 2)];
+    for (session, branch, call, lease) in later_proposals {
+        for hard_denial in [false, true] {
+            let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+            propose_same_plan(&gate, &sandbox, 1, 1, 1, 1);
+
+            let later = OnceLock::new();
+            let channel = LateDenialChannel {
+                before_answer: Box::new(|| {
+                    gate.exit_plan_mode(None, false);
+                    later
+                        .set(propose_same_plan(
+                            &gate, &sandbox, session, branch, call, lease,
+                        ))
+                        .unwrap();
+                }),
+                hard_denial,
+            };
+            let result = gate
+                .review_plan_via_trusted_channel(&channel, || PlanReviewLiveContext {
+                    epochs: sample_epochs(),
+                    current_model: None,
+                    is_streaming: false,
+                })
+                .await;
+
+            assert!(
+                matches!(result, Err(MiddlewareError::PlanApprovalRejected { .. })),
+                "session {session}, branch {branch}, call {call}, lease {lease}: {result:?}"
+            );
+            let pending = later.get().unwrap().clone();
+            assert_eq!(
+                gate.plan_state(),
+                PlanModeState::AwaitingReview(Box::new(pending))
+            );
+        }
+    }
+}
+
+/// Frontends match an answer to its dialog by the approval ID alone.
+#[test]
+fn approval_id_differs_between_submissions_of_the_same_text() {
+    let temp = TempDirGuard::new("approval-id");
+    let workspace_dir = temp.path().join("workspace");
+    let plan_dir = temp.path().join("plans");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::create_dir_all(&plan_dir).unwrap();
+    let sandbox = PlanSandbox::with_default_handle(
+        &plan_dir,
+        &workspace_dir,
+        PlanSlug::parse("auth").unwrap(),
+    )
+    .unwrap();
+
+    let submissions = [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2)];
+    let approval_ids: BTreeSet<String> = submissions
+        .into_iter()
+        .map(|(session, branch, call)| {
+            let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+            propose_same_plan(&gate, &sandbox, session, branch, call, 1)
+                .approval_request()
+                .approval_id
+        })
+        .collect();
+    assert_eq!(approval_ids.len(), submissions.len(), "{approval_ids:?}");
 }
 
 #[test]
@@ -2478,6 +2617,16 @@ echo hello
 }
 
 #[test]
+fn resolve_plan_title_keeps_multi_byte_titles_within_the_byte_limit() {
+    let fallback = PlanSlug::parse("fallback-slug").unwrap();
+    // Three bytes each, so the limit falls inside a character.
+    let supplied = "\u{20ac}".repeat(MAX_PLAN_TITLE_LEN);
+
+    let title = resolve_plan_title(Some(&supplied), "", &fallback);
+    assert_eq!(title, "\u{20ac}".repeat(MAX_PLAN_TITLE_LEN / 3));
+}
+
+#[test]
 fn autosave_payload_sanitizes_slugs_rejects_traversal_and_generates_collision_candidates() {
     let oauth_slug = sanitize_autosave_slug("OAuth2 + PKCE Flow!").unwrap();
     assert_eq!(oauth_slug.as_str(), "oauth2-pkce-flow");
@@ -2731,6 +2880,24 @@ fn approved_plan_handoff_renders_execution_and_subagent_prompts_with_toc_and_con
         strip_inline_markdown("**Goal** & [docs](x) with `my_var_name`"),
         "Goal & docs with my_var_name"
     );
+    assert_eq!(
+        strip_inline_markdown("[**Goal** for `my_var`](x) ![_flow_ chart][1] [a [b](y)"),
+        "Goal for my_var flow chart a [b"
+    );
+}
+
+/// A plan can hold this many brackets, and each one used to scan the rest of the heading.
+#[test]
+fn strip_inline_markdown_reads_unclosed_links_once() {
+    let brackets = "[".repeat(MAX_PLAN_CONTENT_BYTES / 2);
+    for unclosed in [
+        brackets.clone(),
+        format!("{brackets}]"),
+        format!("{brackets}](x"),
+        format!("{brackets}][x"),
+    ] {
+        assert_eq!(strip_inline_markdown(&unclosed), unclosed);
+    }
 }
 
 #[test]
@@ -3115,6 +3282,29 @@ fn handoff_bridge_supports_typed_modes_preserves_non_object_artifacts_and_reserv
         HandoffHookOutcome::Accept
     );
 
+    // A summary that already names the plan does not hide that the artifact is incomplete.
+    let plan_paths = serde_json::json!(["local://compaction-bridge-plan.md"]);
+    for incomplete in [
+        serde_json::json!({ "tasks": ["task-a"] }),
+        serde_json::json!({ "tasks": ["task-a"], "protected_plan_paths": plan_paths }),
+    ] {
+        let input = HandoffHookInput {
+            structured_artifact: Some(incomplete),
+            ..already_enriched.clone()
+        };
+        let HandoffHookOutcome::ReplaceSummary {
+            summary_text: unchanged_summary,
+            structured_artifact: Some(completed),
+        } = handoff.evaluate_hook(&input)
+        else {
+            panic!("the artifact must be completed: {input:?}");
+        };
+        assert_eq!(unchanged_summary, already_enriched.summary_text);
+        assert_eq!(completed["tasks"], serde_json::json!(["task-a"]));
+        assert_eq!(completed["protected_plan_paths"], plan_paths);
+        assert_eq!(completed["session_id"], 11);
+    }
+
     // emit_epoch_boundary_for_hook builds a CompactionEpochBoundary directly from hook input.
     let hook_boundary = handoff
         .emit_epoch_boundary_for_hook(&already_enriched, 3, 9, &config)
@@ -3122,6 +3312,54 @@ fn handoff_bridge_supports_typed_modes_preserves_non_object_artifacts_and_reserv
     assert_eq!(hook_boundary.epoch_id, 3);
     assert_eq!(hook_boundary.source_revision, 9);
     assert_eq!(hook_boundary.first_kept_entry_id, Some(3));
+}
+
+#[test]
+fn local_handoff_does_not_count_a_tool_error_as_ok() {
+    let mut failed_read = read_tool_result_message(3, 1, "file not found", serde_json::json!({}));
+    let Some(ContentBlock::ToolResult(ToolResultBlock {
+        outcome: ToolOutcome::Completed { output },
+        ..
+    })) = failed_read.content.first_mut()
+    else {
+        panic!("expected a completed tool result");
+    };
+    output.is_error = true;
+
+    let messages = [
+        text_message(1, MessageRole::User, "Read the file"),
+        read_tool_call_message(2, 1, serde_json::json!({ "path": "missing.rs" })),
+        failed_read,
+        text_message(4, MessageRole::User, "Go on"),
+    ];
+    let result = HandoffCompaction::new()
+        .build_local_handoff_boundary(
+            &LocalHandoffRequest {
+                messages: &messages,
+                source_revision: 1,
+                current_revision: 1,
+                focus: None,
+                constraints: &ProjectionConstraints::default(),
+                plan_protection: None,
+            },
+            1,
+            &HandoffConfig {
+                keep_recent_entries: 1,
+                max_summary_tokens: 256,
+                module_identity: fixture_module_identity(),
+                scope: ExecutionContextScope::Session {
+                    session_id: SessionId::new(1),
+                    branch_id: BranchId::new(1),
+                },
+                priority: 40,
+            },
+        )
+        .unwrap();
+
+    let summary = &result.boundary.summary_text;
+    assert!(summary.contains("Tools (0 ok, 1 other)"), "{summary}");
+    assert_eq!(result.structured_artifact["tools"]["completed"], 0);
+    assert_eq!(result.structured_artifact["tools"]["non_completed"], 1);
 }
 
 #[test]
@@ -4400,6 +4638,39 @@ fn set_mode_reentry_preserves_original_pre_plan_model_and_post_approval_exit_doe
             deferred: false,
         }
     );
+
+    // The switch announced on such a re-entry names the same model to go back to.
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox: sandbox.clone(),
+        entered_at_unix_ms: 1_700_000_001_100,
+        current_model: Some(sonnet.clone()),
+        resolved_plan_model: None,
+        is_streaming: false,
+    })
+    .unwrap();
+    gate.set_mode(AgentMode::Normal);
+    let switched = gate
+        .enter_plan_mode(EnterPlanModeRequest {
+            session_id,
+            branch_id,
+            sandbox: sandbox.clone(),
+            entered_at_unix_ms: 1_700_000_001_200,
+            current_model: Some(gpt5.clone()),
+            resolved_plan_model: Some(ResolvedPlanModel::for_plan_role(
+                "anthropic/claude-opus-4-6",
+            )),
+            is_streaming: false,
+        })
+        .unwrap();
+    assert_eq!(switched.session.pre_plan_model, Some(sonnet.clone()));
+    let PlanModelTransition::SwitchToPlanModel { previous_model, .. } = switched.model_transition
+    else {
+        panic!("expected a switch, got {:?}", switched.model_transition);
+    };
+    assert_eq!(previous_model, Some(sonnet.clone()));
+    gate.exit_plan_mode(None, false);
 
     // 2. After `approve_plan` already restored `sonnet`, switching to Goal + `gpt5` and calling
     //    `exit_plan_mode` to clear the approved plan returns `PlanModelTransition::None` and
