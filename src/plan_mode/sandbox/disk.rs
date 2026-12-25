@@ -63,18 +63,22 @@ pub(super) fn has_dot_or_parent_segment(raw_path: &str) -> bool {
         .any(|segment| segment == "." || segment == "..")
 }
 
-/// Enforce fail-closed disjointness between `session_plan_dir` and `workspace_root`:
+/// Enforce fail-closed disjointness between host-provided `session_plan_dir` and
+/// `workspace_root`, returning the canonicalized `session_plan_dir` (free of Windows `\\?\`
+/// verbatim prefixes via [`oms_platform_user::canonicalize`]).
 ///
-/// - Rejects `session_plan_dir == workspace_root`.
-/// - Rejects `workspace_root` located inside `session_plan_dir`.
-/// - Rejects `session_plan_dir` located inside `workspace_root`.
-/// - Rejects symlinks (including dangling symlinks) at or above `session_plan_dir` and
-///   symlinks or cross-platform aliases (macOS `/var` vs `/private/var`, Windows case
-///   differences or `\\?\` verbatim prefixes) causing either path to overlap the other.
+/// - Rejects relative paths, `session_plan_dir == workspace_root`, `workspace_root` inside
+///   `session_plan_dir`, and `session_plan_dir` inside `workspace_root`.
+/// - Canonicalizes host-provided parent directories once so OS symlinked parents (e.g.
+///   `/home -> /var/home` on Fedora Silverblue or `/var -> /private/var` on macOS) and
+///   execute-only parent directories work safely without walking/listing every ancestor.
+/// - Rejects symlinks (live or dangling) at `session_plan_dir` itself, symlink loops,
+///   non-directory ancestors, unreadable sandbox directories, and any symlink or platform alias
+///   causing `session_plan_dir` and `workspace_root` to overlap.
 pub(super) fn ensure_distinct_from_workspace(
     session_plan_dir: &Path,
     workspace_root: &Path,
-) -> Result<(), MiddlewareError> {
+) -> Result<PathBuf, MiddlewareError> {
     let target_display = session_plan_dir.display().to_string();
     let dir_rooted = is_rooted_path(session_plan_dir);
     let workspace_rooted = is_rooted_path(workspace_root);
@@ -93,15 +97,26 @@ pub(super) fn ensure_distinct_from_workspace(
         });
     }
 
-    // Reject symlinks (live or dangling) or unreadable/non-directory components in
-    // `session_plan_dir` and all of its existing ancestors.
-    let _existing_dir =
-        open_dir_rejecting_ancestor_symlinks(session_plan_dir, &target_display, true)?;
+    // If `session_plan_dir` itself already exists, verify via `ConfinedRoot::open` that the leaf
+    // directory itself is a readable real directory (not a live or dangling symlink, regular file,
+    // or unreadable directory) without opening parent directories.
+    match ConfinedRoot::open(session_plan_dir) {
+        Ok(_) | Err(FsSafeError::NotFound { .. }) => {}
+        Err(err) => {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: target_display,
+                reason: format!(
+                    "session_plan_dir `{}` failed confinement check: {err}",
+                    session_plan_dir.display()
+                ),
+            });
+        }
+    }
 
-    // Resolve both paths through their deepest existing ancestor via `oms_platform_user::canonicalize`
-    // so symlinks (e.g. workspace_root -> session_plan_dir or ancestor symlink -> workspace_root)
-    // and platform aliases (macOS `/var` vs `/private/var`, Windows `\\?\` or case) are detected
-    // even when leaf subdirectories do not yet exist on disk.
+    // Canonicalize both host-provided paths once through their deepest existing ancestor so
+    // symlinks aliasing `workspace_root` (in either direction) and platform aliases (macOS
+    // `/var` vs `/private/var`, Windows `\\?\` or case, Fedora Silverblue `/home -> /var/home`)
+    // are resolved consistently even when leaf subdirectories do not yet exist on disk.
     let canonical_dir = resolve_canonical_with_existing_ancestor(
         session_plan_dir,
         &target_display,
@@ -122,70 +137,37 @@ pub(super) fn ensure_distinct_from_workspace(
         });
     }
 
-    Ok(())
+    Ok(canonical_dir)
 }
 
-/// Open `dir` as a [`ConfinedRoot`] after verifying that NO ancestor component (and not `dir`
-/// itself) is an untrusted symlink or non-directory.
+/// Open the already-canonicalized `session_plan_dir` via [`ConfinedRoot::open`] without
+/// opening or listing host parent directories.
 ///
-/// - When `allow_missing` is `true`, a missing component (`FsSafeError::NotFound`) returns
-///   `Ok(None)` ONLY after every shallower existing ancestor has been verified symlink-free.
-/// - Every non-`NotFound` error (`SymlinkBlocked`, `PermissionDenied`, `NotADirectory`,
-///   `PathEscape`, `Io` including `ELOOP`, etc.) fails closed with
-///   [`MiddlewareError::PlanSandboxViolation`], preserving the underlying error message (`CS-33`).
-pub(super) fn open_dir_rejecting_ancestor_symlinks(
-    dir: &Path,
+/// - Rejects a symlink (live or dangling), regular file, symlink loop, or unreadable directory
+///   at `session_plan_dir` itself fail-closed.
+/// - When `allow_missing` is `true` and `session_plan_dir` does not yet exist (`NotFound`),
+///   verifies its deepest existing ancestor is a real directory (catching newly introduced
+///   dangling symlinks or non-directory ancestors) and returns `Ok(None)`.
+pub(super) fn open_sandbox_dir(
+    canonical_dir: &Path,
     target_display: &str,
     allow_missing: bool,
 ) -> Result<Option<ConfinedRoot>, MiddlewareError> {
-    let mut chain: Vec<&Path> = dir
-        .ancestors()
-        .filter(|anc| !anc.as_os_str().is_empty())
-        .collect();
-    chain.reverse();
-
-    let Some((leaf_dir, strict_ancestors)) = chain.split_last() else {
-        return Err(MiddlewareError::PlanSandboxViolation {
-            target: target_display.to_owned(),
-            reason: "directory path has no inspectable components".to_owned(),
-        });
-    };
-
-    for &ancestor in strict_ancestors {
-        // Pure filesystem roots (`/` on Unix, `C:\` on Windows) cannot be symlinks.
-        if ancestor.parent().is_none() {
-            continue;
-        }
-        match ConfinedRoot::open(ancestor) {
-            Ok(_opened) => {}
-            Err(FsSafeError::SymlinkBlocked { .. }) if is_trusted_macos_root_symlink(ancestor) => {}
-            Err(FsSafeError::NotFound { .. }) if allow_missing => return Ok(None),
-            Err(err) => {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: target_display.to_owned(),
-                    reason: format!(
-                        "ancestor directory `{}` failed confinement check: {err}",
-                        ancestor.display()
-                    ),
-                });
-            }
-        }
-    }
-
-    match ConfinedRoot::open(leaf_dir) {
+    match ConfinedRoot::open(canonical_dir) {
         Ok(confined) => Ok(Some(confined)),
-        Err(FsSafeError::SymlinkBlocked { .. }) if is_trusted_macos_root_symlink(leaf_dir) => {
-            Err(MiddlewareError::PlanSandboxViolation {
-                target: target_display.to_owned(),
-                reason: "target directory must not itself be a symlink".to_owned(),
-            })
+        Err(FsSafeError::NotFound { .. }) if allow_missing => {
+            let _resolved = resolve_canonical_with_existing_ancestor(
+                canonical_dir,
+                target_display,
+                "session_plan_dir",
+            )?;
+            Ok(None)
         }
-        Err(FsSafeError::NotFound { .. }) if allow_missing => Ok(None),
         Err(err) => Err(MiddlewareError::PlanSandboxViolation {
             target: target_display.to_owned(),
             reason: format!(
-                "directory `{}` failed confinement check: {err}",
-                leaf_dir.display()
+                "session plan directory `{}` failed confinement check: {err}",
+                canonical_dir.display()
             ),
         }),
     }
@@ -250,6 +232,26 @@ fn resolve_canonical_with_existing_ancestor(
     loop {
         match canonicalize(&cursor) {
             Ok(mut resolved) => {
+                // Ensure the deepest existing ancestor is actually a directory (not a regular
+                // file blocking creation of child segments).
+                let meta = std::fs::metadata(&resolved).map_err(|err| {
+                    MiddlewareError::PlanSandboxViolation {
+                        target: target_display.to_owned(),
+                        reason: format!(
+                            "cannot inspect {label} ancestor `{}`: {err}",
+                            resolved.display()
+                        ),
+                    }
+                })?;
+                if !meta.is_dir() {
+                    return Err(MiddlewareError::PlanSandboxViolation {
+                        target: target_display.to_owned(),
+                        reason: format!(
+                            "{label} ancestor `{}` is not a directory",
+                            resolved.display()
+                        ),
+                    });
+                }
                 for segment in tail.into_iter().rev() {
                     resolved.push(segment);
                 }
@@ -299,22 +301,6 @@ fn resolve_canonical_with_existing_ancestor(
             }
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-fn is_trusted_macos_root_symlink(path: &Path) -> bool {
-    let expected = match path.to_str() {
-        Some("/var") => Path::new("/private/var"),
-        Some("/tmp") => Path::new("/private/tmp"),
-        Some("/etc") => Path::new("/private/etc"),
-        _ => return false,
-    };
-    canonicalize(path).is_ok_and(|resolved| resolved == expected)
-}
-
-#[cfg(not(target_os = "macos"))]
-const fn is_trusted_macos_root_symlink(_path: &Path) -> bool {
-    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -380,7 +366,9 @@ fn overlap_segment_matches(lhs: &OverlapSegment, rhs: &OverlapSegment) -> bool {
         (OverlapSegment::RawOs(left_raw), OverlapSegment::RawOs(right_raw)) => {
             left_raw == right_raw
         }
-        _ => false,
+        (OverlapSegment::Root(_), OverlapSegment::Name(_) | OverlapSegment::RawOs(_))
+        | (OverlapSegment::Name(_), OverlapSegment::Root(_) | OverlapSegment::RawOs(_))
+        | (OverlapSegment::RawOs(_), OverlapSegment::Root(_) | OverlapSegment::Name(_)) => false,
     }
 }
 
@@ -407,7 +395,9 @@ fn normalized_overlap_segments(path: &Path) -> Vec<OverlapSegment> {
                             share.to_string_lossy().to_ascii_lowercase()
                         )
                     }
-                    _ => prefix.as_os_str().to_string_lossy().to_ascii_lowercase(),
+                    Prefix::Verbatim(_) | Prefix::DeviceNS(_) => {
+                        prefix.as_os_str().to_string_lossy().to_ascii_lowercase()
+                    }
                 };
                 segments.push(OverlapSegment::Root(root_label));
             }

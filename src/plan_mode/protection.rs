@@ -1,10 +1,14 @@
 //! Compaction protection metadata ensuring active plan files survive compaction intact.
 //!
-//! Protects both the canonical `local://PLAN.md` alias and the session's active
-//! `local://<slug>-plan.md` reference (plus any optional `.oms/plans/<slug>.md` autosave path)
-//! across `ShakeCompaction` and `HandoffCompaction`.
+//! Tracks the canonical `local://PLAN.md` alias, the session's active `local://<slug>-plan.md`
+//! reference, and any optional `.oms/plans/<slug>.md` autosave path.
+//! - For [`crate::ShakeCompaction`], protects **only the newest** plan read (its paired
+//!   `ToolCall` and `ToolResult`) so older historical reads can still be compacted.
+//! - For [`crate::HandoffCompaction`], callers carry [`PlanCompactionProtection::protected_plan_paths`]
+//!   into the handoff summary and structured artifact rather than pinning early read entries in
+//!   `protected_spans` (which would block prefix compaction after an early plan read).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oms_contracts::{
     CanonicalMessage, ContentBlock, LogicalCallId, ProjectionConstraints, RelativeResourcePath,
@@ -152,20 +156,21 @@ impl PlanCompactionProtection {
         false
     }
 
-    /// Scan `messages` and return single-entry [`SpanRange`] spans for every message that reads
-    /// a protected plan file so compaction preserves the plan content intact.
+    /// Scan `messages` and return single-entry [`SpanRange`] spans for **only the newest**
+    /// plan-file read so `ShakeCompaction` keeps the latest plan read intact without pinning
+    /// every older historical read in the transcript.
     ///
     /// Matches both `ToolCall` arguments (`uri`, `path`, `file_path`, `plan_path` with optional
     /// `root_handle`) and `ToolResult` `details_json` (`uri`, `path`, `file_path`,
     /// `resolved_path`), and propagates protection bidirectionally across paired `(ToolCall,
-    /// ToolResult)` entries sharing a [`LogicalCallId`] so `oms-tool-files` `ToolResult` entries
-    /// (which omit `root_handle` in `details_json`) are always preserved alongside their call.
+    /// ToolResult)` entries sharing the newest read's [`LogicalCallId`] so `oms-tool-files`
+    /// `ToolResult` entries (which omit `root_handle` in `details_json`) are always preserved
+    /// alongside their call.
     pub fn protected_spans_for_messages(&self, messages: &[CanonicalMessage]) -> Vec<SpanRange> {
         if self.protected_plan_paths.is_empty() {
             return Vec::new();
         }
-        let mut protected_entry_ids: BTreeSet<u64> = BTreeSet::new();
-        let mut protected_call_ids: BTreeSet<LogicalCallId> = BTreeSet::new();
+        let mut matched_call_ids: BTreeSet<LogicalCallId> = BTreeSet::new();
 
         for msg in messages {
             for block in &msg.content {
@@ -184,8 +189,7 @@ impl PlanCompactionProtection {
                                 })
                         });
                         if matched {
-                            protected_entry_ids.insert(msg.entry_id);
-                            protected_call_ids.insert(spec.logical_call_id);
+                            matched_call_ids.insert(spec.logical_call_id);
                         }
                     }
                     ContentBlock::ToolResult(result) => {
@@ -208,8 +212,7 @@ impl PlanCompactionProtection {
                                     })
                             });
                             if matched {
-                                protected_entry_ids.insert(msg.entry_id);
-                                protected_call_ids.insert(result.logical_call_id);
+                                matched_call_ids.insert(result.logical_call_id);
                             }
                         }
                     }
@@ -222,33 +225,56 @@ impl PlanCompactionProtection {
             }
         }
 
-        if !protected_call_ids.is_empty() {
-            for msg in messages {
-                for block in &msg.content {
-                    match block {
-                        ContentBlock::ToolCall(spec)
-                            if protected_call_ids.contains(&spec.logical_call_id) =>
-                        {
-                            protected_entry_ids.insert(msg.entry_id);
-                        }
-                        ContentBlock::ToolResult(result)
-                            if protected_call_ids.contains(&result.logical_call_id) =>
-                        {
-                            protected_entry_ids.insert(msg.entry_id);
-                        }
-                        ContentBlock::ToolCall(_)
-                        | ContentBlock::ToolResult(_)
-                        | ContentBlock::Text { .. }
-                        | ContentBlock::Reasoning { .. }
-                        | ContentBlock::ImageRef { .. }
-                        | ContentBlock::ArtifactRef { .. }
-                        | ContentBlock::Redacted { .. } => {}
+        if matched_call_ids.is_empty() {
+            return Vec::new();
+        }
+
+        // Collect every entry belonging to each matched plan read (`LogicalCallId`) together
+        // with its newest transcript position so we protect ONLY the newest plan read.
+        let mut entries_by_call: BTreeMap<LogicalCallId, (usize, BTreeSet<u64>)> = BTreeMap::new();
+        for (msg_idx, msg) in messages.iter().enumerate() {
+            for block in &msg.content {
+                match block {
+                    ContentBlock::ToolCall(spec)
+                        if matched_call_ids.contains(&spec.logical_call_id) =>
+                    {
+                        let entry = entries_by_call
+                            .entry(spec.logical_call_id)
+                            .or_insert_with(|| (msg_idx, BTreeSet::new()));
+                        entry.0 = entry.0.max(msg_idx);
+                        entry.1.insert(msg.entry_id);
                     }
+                    ContentBlock::ToolResult(result)
+                        if matched_call_ids.contains(&result.logical_call_id) =>
+                    {
+                        let entry = entries_by_call
+                            .entry(result.logical_call_id)
+                            .or_insert_with(|| (msg_idx, BTreeSet::new()));
+                        entry.0 = entry.0.max(msg_idx);
+                        entry.1.insert(msg.entry_id);
+                    }
+                    ContentBlock::ToolCall(_)
+                    | ContentBlock::ToolResult(_)
+                    | ContentBlock::Text { .. }
+                    | ContentBlock::Reasoning { .. }
+                    | ContentBlock::ImageRef { .. }
+                    | ContentBlock::ArtifactRef { .. }
+                    | ContentBlock::Redacted { .. } => {}
                 }
             }
         }
 
-        protected_entry_ids
+        let Some((_call_id, (_newest_idx, newest_entries))) = entries_by_call
+            .into_iter()
+            .max_by_key(|(call_id, (idx, entries))| {
+                let max_entry = entries.iter().next_back().copied().unwrap_or(0);
+                (*idx, max_entry, call_id.as_u64())
+            })
+        else {
+            return Vec::new();
+        };
+
+        newest_entries
             .into_iter()
             .map(|entry_id| SpanRange {
                 start_entry: entry_id,
@@ -257,7 +283,7 @@ impl PlanCompactionProtection {
             .collect()
     }
 
-    /// Merge all discovered protected plan spans from `messages` into
+    /// Merge the newest protected plan read spans from `messages` into
     /// `constraints.protected_spans` (deduplicated).
     pub fn apply_to_constraints(
         &self,

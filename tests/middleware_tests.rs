@@ -1,5 +1,5 @@
 //! Comprehensive integration & unit tests for `oms-middleware-core`
-//! (RFC-0001 v5 §4.4 Slot 5, R15, Phase 2).
+//! (RFC-0001 v5 §4.4 Slot 5, R15).
 
 #![forbid(unsafe_code)]
 

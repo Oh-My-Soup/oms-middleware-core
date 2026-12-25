@@ -3,7 +3,7 @@
 //! # Lifecycle States
 //! - [`PlanModeState::Inactive`]: Plan Mode is not active.
 //! - [`PlanModeState::Planning`]: Read-only workspace exploration with an exact-file writable
-//!   plan sandbox (`local://<slug>-plan.md`).
+//!   plan sandbox (`<slug>-plan.md` under `sandbox_root_handle`).
 //! - [`PlanModeState::AwaitingReview`]: Plan proposal submitted and frozen awaiting an R16
 //!   [`oms_sdk::TrustedApprovalChannel`] decision (never auto-approved by untrusted model text!).
 //! - [`PlanModeState::Approved`]: Plan approved with verified cryptographic binding, optional
@@ -20,19 +20,19 @@ mod slug;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
     BranchId, CapabilityEpoch, CapabilitySpec, ContentDigest, ExecutionContextScope, LeaseEpoch,
-    LogicalCallId, ModelRole, PolicyEpoch, RelativeResourcePath, SessionId, SpeculationClass,
-    TurnId,
+    LogicalCallId, PolicyEpoch, RelativeResourcePath, SessionId, SpeculationClass, TurnId,
 };
 use serde::{Deserialize, Serialize};
 
-use self::handoff::ApprovedPlanHandoffParts;
 pub use self::{
     autosave::{
         DEFAULT_PLAN_AUTOSAVE_DIR, MAX_AUTOSAVE_CANDIDATES, PlanAutosavePayload,
         autosave_candidate_path, autosave_relative_path, sanitize_autosave_slug,
     },
     handoff::{ApprovedPlanHandoff, PlanHeading, strip_inline_markdown},
-    model_transition::{ModelSelectionSnapshot, PlanModelTransition, ResolvedPlanModel},
+    model_transition::{
+        ModelSelectionSnapshot, PlanModelTransition, PlanThinkingEffort, ResolvedPlanModel,
+    },
     protection::PlanCompactionProtection,
     sandbox::{DEFAULT_PLAN_SANDBOX_ROOT_HANDLE, PlanSandbox},
     slug::{
@@ -58,22 +58,12 @@ const fn default_true() -> bool {
     true
 }
 
-const fn default_plan_model_role() -> ModelRole {
-    ModelRole::Plan
-}
-
 /// Persistent configuration governing Plan Mode lifecycle behavior.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanModeSettings {
     /// Automatically generate an autosave payload for `.oms/plans/<slug>.md` on approval.
     #[serde(default)]
     pub autosave: bool,
-    /// Enter Plan Mode automatically when a new session starts.
-    #[serde(default)]
-    pub default_on_startup: bool,
-    /// Logical [`ModelRole`] active while in Plan Mode (defaults to [`ModelRole::Plan`]).
-    #[serde(default = "default_plan_model_role")]
-    pub plan_model_role: ModelRole,
     /// Restore the pre-plan model and thinking effort when exiting Plan Mode.
     #[serde(default = "default_true")]
     pub restore_model_on_exit: bool,
@@ -86,8 +76,6 @@ impl Default for PlanModeSettings {
     fn default() -> Self {
         Self {
             autosave: false,
-            default_on_startup: false,
-            plan_model_role: ModelRole::Plan,
             restore_model_on_exit: true,
             autosave_dir: None,
         }
@@ -95,6 +83,9 @@ impl Default for PlanModeSettings {
 }
 
 /// Live security epochs checked fail-closed during R16 plan approval verification.
+///
+/// Intentionally does not implement [`Default`] so callers must always supply live epochs
+/// rather than inadvertently comparing matching placeholder values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanApprovalEpochs {
     pub lease_epoch: LeaseEpoch,
@@ -102,18 +93,32 @@ pub struct PlanApprovalEpochs {
     pub capability_epoch: CapabilityEpoch,
 }
 
-impl Default for PlanApprovalEpochs {
-    fn default() -> Self {
+impl PlanApprovalEpochs {
+    /// Construct [`PlanApprovalEpochs`] from explicit live fencing epochs.
+    pub const fn new(
+        lease_epoch: LeaseEpoch,
+        policy_epoch: PolicyEpoch,
+        capability_epoch: CapabilityEpoch,
+    ) -> Self {
         Self {
-            lease_epoch: LeaseEpoch::initial(),
-            policy_epoch: PolicyEpoch::initial(),
-            capability_epoch: CapabilityEpoch::initial(),
+            lease_epoch,
+            policy_epoch,
+            capability_epoch,
         }
     }
 }
 
+/// Live runtime context sampled immediately before committing an R16 plan approval decision
+/// (after awaiting [`oms_sdk::TrustedApprovalChannel::request_approval`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanReviewLiveContext {
+    pub epochs: PlanApprovalEpochs,
+    pub current_model: Option<ModelSelectionSnapshot>,
+    pub is_streaming: bool,
+}
+
 /// Active read-only planning session carrying its exact-file writable [`PlanSandbox`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ActivePlanSession {
     pub session_id: SessionId,
     pub branch_id: BranchId,
@@ -135,26 +140,51 @@ pub struct ActivePlanSession {
 ///
 /// While in [`PlanModeState::AwaitingReview`], the plan file is frozen (writes are denied)
 /// so the approved content digest cannot drift (TOCTOU-free).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanProposal {
     pub proposal_id: String,
-    pub session_id: SessionId,
-    pub branch_id: BranchId,
+    pub session: ActivePlanSession,
     pub turn_id: TurnId,
-    pub sandbox: PlanSandbox,
     pub title: String,
     pub content: String,
     pub content_digest: ContentDigest,
     pub submitted_at_unix_ms: u64,
     pub revision: u32,
-    pub previous_mode: AgentMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_plan_model: Option<ModelSelectionSnapshot>,
     /// Cryptographically bound R16 authorization tuple verified upon approval.
     pub expected_binding: AuthorizationBinding,
 }
 
 impl PlanProposal {
+    /// Session identifier of the underlying planning session.
+    pub const fn session_id(&self) -> SessionId {
+        self.session.session_id
+    }
+
+    /// Branch identifier of the underlying planning session.
+    pub const fn branch_id(&self) -> BranchId {
+        self.session.branch_id
+    }
+
+    /// Confined [`PlanSandbox`] of the underlying planning session.
+    pub const fn sandbox(&self) -> &PlanSandbox {
+        &self.session.sandbox
+    }
+
+    /// Mode to restore upon approval or cancellation.
+    pub const fn previous_mode(&self) -> AgentMode {
+        self.session.previous_mode
+    }
+
+    /// Original pre-plan model snapshot captured when Plan Mode was entered.
+    pub const fn pre_plan_model(&self) -> Option<&ModelSelectionSnapshot> {
+        self.session.pre_plan_model.as_ref()
+    }
+
+    /// Timestamp when Plan Mode was originally entered.
+    pub const fn entered_at_unix_ms(&self) -> u64 {
+        self.session.entered_at_unix_ms
+    }
+
     /// Construct the R16 [`ApprovalRequest`] delivered over [`oms_sdk::TrustedApprovalChannel`].
     ///
     /// Ordinary frontend plugins and untrusted model output cannot forge a matching decision
@@ -166,12 +196,12 @@ impl PlanProposal {
             summary: format!(
                 "Approve plan `{}` ({}) [rev {}, sha256:{}]",
                 self.title,
-                self.sandbox.local_url(),
+                self.session.sandbox.local_url(),
                 self.revision,
                 self.content_digest.as_hex()
             ),
             requested_capabilities: vec![CapabilitySpec::SessionAppend {
-                session_scope: Some(self.session_id),
+                session_scope: Some(self.session.session_id),
             }],
             binding: self.expected_binding.clone(),
             speculation_class: SpeculationClass::None,
@@ -180,56 +210,100 @@ impl PlanProposal {
 }
 
 /// R16-approved plan record ready for execution handoff and optional autosave.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// All fields are private and deserialization is intentionally unimplemented so an
+/// [`ApprovedPlan`] can ONLY be constructed by [`PlanModeState::approve_plan`] after
+/// cryptographic binding and live-epoch verification succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApprovedPlan {
-    pub proposal_id: String,
-    pub session_id: SessionId,
-    pub branch_id: BranchId,
-    pub sandbox: PlanSandbox,
-    pub title: String,
-    pub content: String,
-    pub content_digest: ContentDigest,
-    pub approved_at_unix_ms: u64,
-    pub approval_binding: AuthorizationBinding,
+    proposal: PlanProposal,
+    approved_at_unix_ms: u64,
+    approval_binding: AuthorizationBinding,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub autosave_payload: Option<PlanAutosavePayload>,
-    pub restored_mode: AgentMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_plan_model: Option<ModelSelectionSnapshot>,
+    autosave_payload: Option<PlanAutosavePayload>,
 }
 
 impl ApprovedPlan {
+    /// Underlying R16-verified [`PlanProposal`].
+    pub const fn proposal(&self) -> &PlanProposal {
+        &self.proposal
+    }
+
+    /// Proposal identifier of the approved plan.
+    pub fn proposal_id(&self) -> &str {
+        &self.proposal.proposal_id
+    }
+
+    /// Session identifier bound to the approved plan.
+    pub const fn session_id(&self) -> SessionId {
+        self.proposal.session.session_id
+    }
+
+    /// Branch identifier bound to the approved plan.
+    pub const fn branch_id(&self) -> BranchId {
+        self.proposal.session.branch_id
+    }
+
+    /// Confined [`PlanSandbox`] of the approved plan.
+    pub const fn sandbox(&self) -> &PlanSandbox {
+        &self.proposal.session.sandbox
+    }
+
+    /// Human-readable title of the approved plan.
+    pub fn title(&self) -> &str {
+        &self.proposal.title
+    }
+
+    /// Full approved plan Markdown content.
+    pub fn content(&self) -> &str {
+        &self.proposal.content
+    }
+
+    /// SHA-256 digest of the approved plan content.
+    pub const fn content_digest(&self) -> &ContentDigest {
+        &self.proposal.content_digest
+    }
+
+    /// Approval timestamp in Unix milliseconds.
+    pub const fn approved_at_unix_ms(&self) -> u64 {
+        self.approved_at_unix_ms
+    }
+
+    /// Verified R16 [`AuthorizationBinding`] returned by the trusted approval channel.
+    pub const fn approval_binding(&self) -> &AuthorizationBinding {
+        &self.approval_binding
+    }
+
+    /// Optional workspace-relative autosave payload generated on approval.
+    pub const fn autosave_payload(&self) -> Option<&PlanAutosavePayload> {
+        self.autosave_payload.as_ref()
+    }
+
+    /// Execution mode restored upon plan approval.
+    pub const fn restored_mode(&self) -> AgentMode {
+        self.proposal.session.previous_mode
+    }
+
+    /// Pre-plan model snapshot captured at Plan Mode entry.
+    pub const fn pre_plan_model(&self) -> Option<&ModelSelectionSnapshot> {
+        self.proposal.session.pre_plan_model.as_ref()
+    }
+
     /// Build an immutable [`ApprovedPlanHandoff`] payload for execution turns and subagents.
     pub fn to_handoff(&self) -> ApprovedPlanHandoff {
-        let autosave_path = self
-            .autosave_payload
-            .as_ref()
-            .map(|payload| payload.relative_path.clone());
-        let protection =
-            PlanCompactionProtection::from_sandbox(&self.sandbox, autosave_path.as_ref());
-        ApprovedPlanHandoff::from_approved(ApprovedPlanHandoffParts {
-            proposal_id: self.proposal_id.clone(),
-            session_id: self.session_id,
-            branch_id: self.branch_id,
-            slug: self.sandbox.slug().clone(),
-            title: self.title.clone(),
-            plan_url: self.sandbox.local_url().to_owned(),
-            content: self.content.clone(),
-            content_digest: self.content_digest.clone(),
-            autosave_path,
-            protected_plan_paths: protection.protected_plan_paths,
-            approved_at_unix_ms: self.approved_at_unix_ms,
-        })
+        ApprovedPlanHandoff::from_approved(self)
     }
 }
 
 /// Typed input to enter Plan Mode (`Inactive | Approved -> Planning`).
+///
+/// Does not carry `previous_mode` — [`crate::ModeGateMiddleware`] records its own active mode so
+/// callers cannot override a read-only gate (such as `Prewalk`) into `Normal` on exit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnterPlanModeRequest {
     pub session_id: SessionId,
     pub branch_id: BranchId,
     pub sandbox: PlanSandbox,
-    pub previous_mode: AgentMode,
     pub entered_at_unix_ms: u64,
     pub current_model: Option<ModelSelectionSnapshot>,
     pub resolved_plan_model: Option<ResolvedPlanModel>,
@@ -289,18 +363,18 @@ pub enum PlanReviewOutcome {
 }
 
 /// Complete typed Plan Mode lifecycle state machine (`CS-83`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PlanModeState {
     /// Plan Mode is inactive.
     #[default]
     Inactive,
-    /// Actively exploring read-only and drafting `local://<slug>-plan.md`.
-    Planning(ActivePlanSession),
+    /// Actively exploring read-only and drafting `<slug>-plan.md` inside the sandbox.
+    Planning(Box<ActivePlanSession>),
     /// Plan proposal submitted and frozen awaiting R16 trusted approval.
-    AwaitingReview(PlanProposal),
+    AwaitingReview(Box<PlanProposal>),
     /// Plan approved via R16 trusted approval channel and ready for execution handoff.
-    Approved(ApprovedPlan),
+    Approved(Box<ApprovedPlan>),
 }
 
 impl PlanModeState {
@@ -320,6 +394,7 @@ impl PlanModeState {
     pub fn enter_plan_mode(
         &mut self,
         request: EnterPlanModeRequest,
+        previous_mode: AgentMode,
         settings: &PlanModeSettings,
     ) -> Result<EnterPlanModeOutcome, MiddlewareError> {
         if !matches!(self, Self::Inactive | Self::Approved(_)) {
@@ -330,7 +405,7 @@ impl PlanModeState {
             });
         }
 
-        let restored_mode = match request.previous_mode {
+        let restored_mode = match previous_mode {
             AgentMode::Plan | AgentMode::Normal => AgentMode::Normal,
             AgentMode::Goal => AgentMode::Goal,
             AgentMode::Prewalk => AgentMode::Prewalk,
@@ -359,7 +434,7 @@ impl PlanModeState {
             latest_feedback: None,
         };
 
-        *self = Self::Planning(session.clone());
+        *self = Self::Planning(Box::new(session.clone()));
 
         Ok(EnterPlanModeOutcome {
             session,
@@ -371,7 +446,9 @@ impl PlanModeState {
     /// Submit a finalized draft plan for R16 trusted review (`Planning -> AwaitingReview`).
     ///
     /// Freezes the exact content digest inside [`PlanProposal::expected_binding`] so any
-    /// subsequent tampering invalidates approval.
+    /// subsequent tampering invalidates approval, and rejects submissions once
+    /// [`MAX_PLAN_REVISIONS`] revisions have already been exhausted so a proposal can never
+    /// become stuck in `awaiting_review`.
     pub fn submit_plan_proposal(
         &mut self,
         request: SubmitPlanProposalRequest,
@@ -392,6 +469,11 @@ impl PlanModeState {
                 reason: "proposal session_id/branch_id does not match the active planning session"
                     .to_owned(),
             });
+        }
+        if active.revision_count >= MAX_PLAN_REVISIONS {
+            return Err(MiddlewareError::InvalidConstraint(format!(
+                "plan revision limit {MAX_PLAN_REVISIONS} reached; exit and start a fresh plan session"
+            )));
         }
         if request.content.trim().is_empty() {
             return Err(MiddlewareError::InvalidConstraint(
@@ -438,21 +520,17 @@ impl PlanModeState {
 
         let proposal = PlanProposal {
             proposal_id,
-            session_id: active.session_id,
-            branch_id: active.branch_id,
+            session: active.as_ref().clone(),
             turn_id: request.turn_id,
-            sandbox: active.sandbox.clone(),
             title,
             content: request.content,
             content_digest,
             submitted_at_unix_ms: request.submitted_at_unix_ms,
             revision,
-            previous_mode: active.previous_mode,
-            pre_plan_model: active.pre_plan_model.clone(),
             expected_binding,
         };
 
-        *self = Self::AwaitingReview(proposal.clone());
+        *self = Self::AwaitingReview(Box::new(proposal.clone()));
         Ok(proposal)
     }
 
@@ -498,7 +576,9 @@ impl PlanModeState {
                         session_id,
                         branch_id,
                     } => {
-                        if *session_id != proposal.session_id || *branch_id != proposal.branch_id {
+                        if *session_id != proposal.session_id()
+                            || *branch_id != proposal.branch_id()
+                        {
                             return Err(MiddlewareError::PlanApprovalRejected {
                                 reason:
                                     "ApprovedForScope session/branch does not match pending proposal"
@@ -530,10 +610,10 @@ impl PlanModeState {
 
         let autosave_payload = if settings.autosave {
             Some(PlanAutosavePayload::build(
-                proposal.sandbox.slug().clone(),
+                proposal.sandbox().slug().clone(),
                 proposal.title.clone(),
                 proposal.content.clone(),
-                proposal.sandbox.local_url(),
+                proposal.sandbox().local_url(),
                 settings.autosave_dir.as_ref(),
             )?)
         } else {
@@ -542,31 +622,23 @@ impl PlanModeState {
 
         let model_transition = PlanModelTransition::calculate_exit(
             current_model,
-            proposal.pre_plan_model.as_ref(),
+            proposal.pre_plan_model(),
             settings,
             is_streaming,
         );
 
         let approved_plan = ApprovedPlan {
-            proposal_id: proposal.proposal_id.clone(),
-            session_id: proposal.session_id,
-            branch_id: proposal.branch_id,
-            sandbox: proposal.sandbox.clone(),
-            title: proposal.title.clone(),
-            content: proposal.content.clone(),
-            content_digest: proposal.content_digest.clone(),
+            proposal: proposal.as_ref().clone(),
             approved_at_unix_ms,
             approval_binding: binding.clone(),
             autosave_payload: autosave_payload.clone(),
-            restored_mode: proposal.previous_mode,
-            pre_plan_model: proposal.pre_plan_model.clone(),
         };
 
         let handoff = approved_plan.to_handoff();
         let protected_plan_paths = handoff.protected_plan_paths().to_vec();
-        let restored_mode = approved_plan.restored_mode;
+        let restored_mode = approved_plan.restored_mode();
 
-        *self = Self::Approved(approved_plan.clone());
+        *self = Self::Approved(Box::new(approved_plan.clone()));
 
         Ok(ApprovePlanOutcome {
             approved_plan,
@@ -579,7 +651,10 @@ impl PlanModeState {
     }
 
     /// Reject a pending [`PlanProposal`] with human reviewer feedback, returning to
-    /// [`Self::Planning`] so the agent can revise `local://<slug>-plan.md`.
+    /// [`Self::Planning`] so the agent can revise `<slug>-plan.md` inside the sandbox.
+    ///
+    /// Overlong feedback (`> MAX_PLAN_FEEDBACK_BYTES`) is cleanly truncated at a UTF-8 character
+    /// boundary rather than failing and stranding the proposal in `awaiting_review`.
     pub fn reject_plan_with_feedback(
         &mut self,
         feedback: impl Into<String>,
@@ -599,31 +674,14 @@ impl PlanModeState {
                 "rejection feedback must not be empty".to_owned(),
             ));
         }
-        if trimmed.len() > MAX_PLAN_FEEDBACK_BYTES {
-            return Err(MiddlewareError::InvalidConstraint(format!(
-                "rejection feedback length {} exceeds max {MAX_PLAN_FEEDBACK_BYTES} bytes",
-                trimmed.len()
-            )));
-        }
-        if proposal.revision > MAX_PLAN_REVISIONS {
-            return Err(MiddlewareError::InvalidConstraint(format!(
-                "plan revision count {} exceeds max {MAX_PLAN_REVISIONS}",
-                proposal.revision
-            )));
-        }
 
-        let session = ActivePlanSession {
-            session_id: proposal.session_id,
-            branch_id: proposal.branch_id,
-            sandbox: proposal.sandbox.clone(),
-            entered_at_unix_ms: proposal.submitted_at_unix_ms,
-            previous_mode: proposal.previous_mode,
-            pre_plan_model: proposal.pre_plan_model.clone(),
-            revision_count: proposal.revision,
-            latest_feedback: Some(trimmed.to_owned()),
-        };
+        let bounded_feedback = truncate_feedback_utf8(trimmed, MAX_PLAN_FEEDBACK_BYTES);
 
-        *self = Self::Planning(session.clone());
+        let mut session = proposal.session.clone();
+        session.revision_count = proposal.revision;
+        session.latest_feedback = Some(bounded_feedback);
+
+        *self = Self::Planning(Box::new(session.clone()));
         Ok(session)
     }
 
@@ -692,10 +750,8 @@ impl PlanModeState {
         let (restored_mode, pre_plan_model) = match self {
             Self::Inactive => (AgentMode::Normal, None),
             Self::Planning(active) => (active.previous_mode, active.pre_plan_model.as_ref()),
-            Self::AwaitingReview(proposal) => {
-                (proposal.previous_mode, proposal.pre_plan_model.as_ref())
-            }
-            Self::Approved(approved) => (approved.restored_mode, approved.pre_plan_model.as_ref()),
+            Self::AwaitingReview(proposal) => (proposal.previous_mode(), proposal.pre_plan_model()),
+            Self::Approved(approved) => (approved.restored_mode(), approved.pre_plan_model()),
         };
 
         let model_transition = PlanModelTransition::calculate_exit(
@@ -724,7 +780,7 @@ impl PlanModeState {
     ) -> PlanModelTransition {
         let pre_plan_model = match self {
             Self::Planning(active) => active.pre_plan_model.as_ref(),
-            Self::AwaitingReview(proposal) => proposal.pre_plan_model.as_ref(),
+            Self::AwaitingReview(proposal) => proposal.pre_plan_model(),
             Self::Inactive | Self::Approved(_) => return PlanModelTransition::None,
         };
         PlanModelTransition::calculate_reconcile(
@@ -752,14 +808,13 @@ impl PlanModeState {
             Self::Inactive => PlanCompactionProtection::empty(),
             Self::Planning(active) => PlanCompactionProtection::from_sandbox(&active.sandbox, None),
             Self::AwaitingReview(proposal) => {
-                PlanCompactionProtection::from_sandbox(&proposal.sandbox, None)
+                PlanCompactionProtection::from_sandbox(proposal.sandbox(), None)
             }
             Self::Approved(approved) => {
                 let autosave_path = approved
-                    .autosave_payload
-                    .as_ref()
+                    .autosave_payload()
                     .map(|payload| &payload.relative_path);
-                PlanCompactionProtection::from_sandbox(&approved.sandbox, autosave_path)
+                PlanCompactionProtection::from_sandbox(approved.sandbox(), autosave_path)
             }
         }
     }
@@ -808,4 +863,25 @@ fn verify_proposal_binding(
         });
     }
     Ok(())
+}
+
+fn truncate_feedback_utf8(trimmed: &str, max_bytes: usize) -> String {
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_owned();
+    }
+    let suffix = "...";
+    let body_cap = max_bytes.saturating_sub(suffix.len());
+    let mut cut = body_cap.min(trimmed.len());
+    while cut > 0 && !trimmed.is_char_boundary(cut) {
+        cut = cut.saturating_sub(1);
+    }
+    let prefix = trimmed.get(..cut).unwrap_or_default().trim_end();
+    if prefix.is_empty() {
+        let mut raw_cut = max_bytes.min(trimmed.len());
+        while raw_cut > 0 && !trimmed.is_char_boundary(raw_cut) {
+            raw_cut = raw_cut.saturating_sub(1);
+        }
+        return trimmed.get(..raw_cut).unwrap_or_default().to_owned();
+    }
+    format!("{prefix}{suffix}")
 }

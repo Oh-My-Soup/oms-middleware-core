@@ -12,7 +12,7 @@
 //!    [`oms_contracts::MiddlewareProposal`]s and [`oms_contracts::PromptContribution`]s.
 //! 5. [`ModeGateMiddleware`] (`modes`): `AgentMode::{Normal, Plan, Goal, Prewalk}` tool gate.
 //! 6. [`PlanModeState`] (`plan_mode`): full typed Plan Mode lifecycle (`Inactive`, `Planning`,
-//!    `AwaitingReview`, `Approved`), exact-file `local://<slug>-plan.md` sandbox confinement, R16
+//!    `AwaitingReview`, `Approved`), exact-file `<slug>-plan.md` sandbox confinement, R16
 //!    trusted approval channel verification, `.oms/plans/<slug>.md` autosave payloads, compaction
 //!    protection metadata, [`ApprovedPlanHandoff`], and deterministic [`PlanModelTransition`].
 
@@ -28,9 +28,9 @@ pub mod ttsr;
 
 pub use error::MiddlewareError;
 pub use handoff::{
-    CompactionEpochBoundary, DEFAULT_HANDOFF_PROMPT, DEFAULT_LOCAL_HANDOFF_PROMPT,
-    HandoffCompaction, HandoffConfig, HandoffHookInput, HandoffHookOutcome, HandoffPlanRequest,
-    HandoffSideRequest, LocalHandoffResult,
+    CompactionEpochBoundary, DEFAULT_HANDOFF_PROMPT, HandoffCompaction, HandoffConfig,
+    HandoffHookInput, HandoffHookOutcome, HandoffMode, HandoffPlanRequest, HandoffSideRequest,
+    LocalHandoffRequest, LocalHandoffResult,
 };
 pub use modes::{AgentMode, ModeGateMiddleware, PrewalkTransitionSignal};
 pub use plan_mode::{
@@ -40,9 +40,10 @@ pub use plan_mode::{
     MAX_AUTOSAVE_CANDIDATES, MAX_PLAN_CONTENT_BYTES, MAX_PLAN_FEEDBACK_BYTES, MAX_PLAN_REVISIONS,
     MAX_PLAN_SLUG_LEN, MAX_PLAN_TITLE_LEN, ModelSelectionSnapshot, PLAN_APPROVAL_TOOL_ID,
     PlanApprovalEpochs, PlanAutosavePayload, PlanCompactionProtection, PlanHeading,
-    PlanModeSettings, PlanModeState, PlanModelTransition, PlanProposal, PlanReviewOutcome,
-    PlanSandbox, PlanSlug, ResolvedPlanModel, SubmitPlanProposalRequest, autosave_candidate_path,
-    autosave_relative_path, resolve_plan_title, sanitize_autosave_slug, strip_inline_markdown,
+    PlanModeSettings, PlanModeState, PlanModelTransition, PlanProposal, PlanReviewLiveContext,
+    PlanReviewOutcome, PlanSandbox, PlanSlug, PlanThinkingEffort, ResolvedPlanModel,
+    SubmitPlanProposalRequest, autosave_candidate_path, autosave_relative_path, resolve_plan_title,
+    sanitize_autosave_slug, strip_inline_markdown,
 };
 pub use shake::{
     CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeCompactionResult, ShakeConfig,

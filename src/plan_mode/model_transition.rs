@@ -38,6 +38,21 @@ impl ModelSelectionSnapshot {
     }
 }
 
+/// Thinking effort preference resolved for the Plan Mode target model (`CS-83`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", content = "effort", rename_all = "snake_case")]
+pub enum PlanThinkingEffort {
+    /// No thinking effort preference configured for the plan role.
+    #[default]
+    Unspecified,
+    /// Role default thinking effort applied when switching models, without overriding the
+    /// active thinking effort if the session is already on the target model.
+    RoleDefault(String),
+    /// Explicit thinking effort override applied both when switching models and when the
+    /// session is already on the target model.
+    Explicit(String),
+}
+
 /// Target model resolved for the Plan Mode role (typically [`ModelRole::Plan`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedPlanModel {
@@ -46,13 +61,9 @@ pub struct ResolvedPlanModel {
     /// Logical [`ModelRole`] that resolved this model (defaults to [`ModelRole::Plan`]).
     #[serde(default = "default_plan_role")]
     pub role: ModelRole,
-    /// Optional thinking effort resolved for the plan role.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_effort: Option<String>,
-    /// When `true`, `thinking_effort` was explicitly configured on the role and should be
-    /// applied even when the active session is already on `model_id`.
+    /// Thinking effort preference resolved for the plan role.
     #[serde(default)]
-    pub explicit_thinking_effort: bool,
+    pub thinking_effort: PlanThinkingEffort,
 }
 
 const fn default_plan_role() -> ModelRole {
@@ -65,8 +76,7 @@ impl ResolvedPlanModel {
         Self {
             model_id: model_id.into(),
             role: ModelRole::Plan,
-            thinking_effort: None,
-            explicit_thinking_effort: false,
+            thinking_effort: PlanThinkingEffort::Unspecified,
         }
     }
 
@@ -75,15 +85,19 @@ impl ResolvedPlanModel {
         Self {
             model_id: model_id.into(),
             role,
-            thinking_effort: None,
-            explicit_thinking_effort: false,
+            thinking_effort: PlanThinkingEffort::Unspecified,
         }
+    }
+
+    /// Attach a role-default thinking effort applied when switching models.
+    pub fn with_role_default_thinking_effort(mut self, effort: impl Into<String>) -> Self {
+        self.thinking_effort = PlanThinkingEffort::RoleDefault(effort.into());
+        self
     }
 
     /// Attach an explicit thinking effort override for the plan role.
     pub fn with_explicit_thinking_effort(mut self, effort: impl Into<String>) -> Self {
-        self.thinking_effort = Some(effort.into());
-        self.explicit_thinking_effort = true;
+        self.thinking_effort = PlanThinkingEffort::Explicit(effort.into());
         self
     }
 }
@@ -117,11 +131,11 @@ pub enum PlanModelTransition {
 impl PlanModelTransition {
     /// Compute the deterministic model transition upon entering Plan Mode.
     ///
-    /// - Switches to `resolved_plan` (using `settings.plan_model_role` if `resolved_plan` matches
-    ///   or carrying `resolved_plan.role`) and captures `current` as `previous_model` when
-    ///   `settings.restore_model_on_exit` is enabled.
-    /// - If already on the target model ID, applies only an explicit thinking-effort override (or
-    ///   returns [`Self::None`]).
+    /// - Switches to `resolved_plan` and captures `current` as `previous_model` when
+    ///   `settings.restore_model_on_exit` is enabled, applying either [`PlanThinkingEffort::RoleDefault`]
+    ///   or [`PlanThinkingEffort::Explicit`].
+    /// - If already on the target model ID, applies only [`PlanThinkingEffort::Explicit`] when it
+    ///   differs from the active effort (or returns [`Self::None`]).
     /// - Sets `deferred = true` whenever `is_streaming` is `true` so callers wait for turn end.
     pub fn calculate_enter(
         current: Option<&ModelSelectionSnapshot>,
@@ -135,25 +149,31 @@ impl PlanModelTransition {
         if plan_model.model_id.trim().is_empty() {
             return Self::None;
         }
-        let plan_effort = plan_model
-            .explicit_thinking_effort
-            .then(|| plan_model.thinking_effort.clone())
-            .flatten();
 
         if let Some(active) = current {
             if active.model_id == plan_model.model_id {
-                return if plan_model.explicit_thinking_effort
-                    && active.thinking_effort != plan_effort
-                {
-                    Self::UpdateThinking {
-                        thinking_effort: plan_effort,
-                        deferred: is_streaming,
+                return match &plan_model.thinking_effort {
+                    PlanThinkingEffort::Explicit(effort)
+                        if active.thinking_effort.as_deref() != Some(effort.as_str()) =>
+                    {
+                        Self::UpdateThinking {
+                            thinking_effort: Some(effort.clone()),
+                            deferred: is_streaming,
+                        }
                     }
-                } else {
-                    Self::None
+                    PlanThinkingEffort::Unspecified
+                    | PlanThinkingEffort::RoleDefault(_)
+                    | PlanThinkingEffort::Explicit(_) => Self::None,
                 };
             }
         }
+
+        let switch_effort = match &plan_model.thinking_effort {
+            PlanThinkingEffort::Unspecified => None,
+            PlanThinkingEffort::RoleDefault(effort) | PlanThinkingEffort::Explicit(effort) => {
+                Some(effort.clone())
+            }
+        };
 
         let previous_model = settings
             .restore_model_on_exit
@@ -163,7 +183,7 @@ impl PlanModelTransition {
         Self::SwitchToPlanModel {
             target_role: plan_model.role.clone(),
             target_model_id: plan_model.model_id.clone(),
-            thinking_effort: plan_effort,
+            thinking_effort: switch_effort,
             previous_model,
             deferred: is_streaming,
         }
@@ -195,7 +215,17 @@ impl PlanModelTransition {
                     .flatten(),
                 deferred,
             },
-            other => other,
+            Self::None => Self::None,
+            Self::UpdateThinking {
+                thinking_effort,
+                deferred,
+            } => Self::UpdateThinking {
+                thinking_effort,
+                deferred,
+            },
+            Self::RestorePreviousModel { model, deferred } => {
+                Self::RestorePreviousModel { model, deferred }
+            }
         }
     }
 
@@ -248,16 +278,20 @@ impl PlanModelTransition {
         }
     }
 
-    /// Apply this transition's target [`ModelRole`] onto a Wave 0 [`ModelRequestOptions`].
+    /// Apply this transition's target [`ModelRole`] onto [`ModelRequestOptions`].
+    ///
+    /// When restoring a previous model that had no explicit role (`role == None`), clears any
+    /// prior `ModelRole::Plan` back to `None`.
     pub fn apply_to_request_options(&self, options: ModelRequestOptions) -> ModelRequestOptions {
         match self {
             Self::SwitchToPlanModel { target_role, .. } => {
                 options.with_model_role(target_role.clone())
             }
-            Self::RestorePreviousModel { model, .. } => match &model.role {
-                Some(role) => options.with_model_role(role.clone()),
-                None => options,
-            },
+            Self::RestorePreviousModel { model, .. } => {
+                let mut updated = options;
+                updated.model_role.clone_from(&model.role);
+                updated
+            }
             Self::None | Self::UpdateThinking { .. } => options,
         }
     }
