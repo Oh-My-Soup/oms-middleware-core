@@ -345,18 +345,15 @@ fn sanitize_display_title(raw: &str) -> String {
         if ch.is_control() {
             continue;
         }
-        if ch.is_whitespace() {
-            if !prev_space {
-                cleaned.push(' ');
-                prev_space = true;
-            }
-        } else {
-            cleaned.push(ch);
-            prev_space = false;
+        let next = if ch.is_whitespace() { ' ' } else { ch };
+        if next == ' ' && prev_space {
+            continue;
         }
-        if cleaned.len() >= MAX_PLAN_TITLE_LEN {
+        if cleaned.len().saturating_add(next.len_utf8()) > MAX_PLAN_TITLE_LEN {
             break;
         }
+        cleaned.push(next);
+        prev_space = next == ' ';
     }
     cleaned.trim().to_owned()
 }

@@ -200,13 +200,8 @@ impl ModeGateMiddleware {
         is_streaming: bool,
     ) -> PlanModelTransition {
         let mut guard = self.write_state();
-        if guard.execution.mode() == new_mode {
-            if let GateExecutionState::Prewalk {
-                checklist_items, ..
-            } = &mut guard.execution
-            {
-                *checklist_items = 0;
-            }
+        // Plan Mode goes on, so nothing is restored yet.
+        if guard.execution.mode() == AgentMode::Plan && new_mode == AgentMode::Plan {
             return PlanModelTransition::None;
         }
         let settings = guard.plan_settings.clone();
@@ -214,6 +209,7 @@ impl ModeGateMiddleware {
         let transition = if new_mode == AgentMode::Plan {
             PlanModelTransition::None
         } else {
+            // The mode can stay the same here: `set_mode` may have left a restore behind.
             let pre_plan = carry.pending_pre_plan_model.take();
             PlanModelTransition::calculate_exit(
                 current_model,
@@ -361,8 +357,8 @@ impl ModeGateMiddleware {
     ///
     /// Releases the internal state lock before awaiting `channel.request_approval(...)`, queries
     /// `live_context()` **after** the channel responds so post-await validation checks the live
-    /// epochs, model selection, and streaming state, and re-verifies that the pending
-    /// `proposal_id` has not changed before committing the transition (TOCTOU-free).
+    /// epochs, model selection, and streaming state, and applies the decision only if the pending
+    /// proposal still asks for exactly the approval that the channel was shown (TOCTOU-free).
     pub async fn review_plan_via_trusted_channel<LiveFn>(
         &self,
         channel: &dyn TrustedApprovalChannel,
@@ -371,7 +367,7 @@ impl ModeGateMiddleware {
     where
         LiveFn: FnOnce() -> PlanReviewLiveContext,
     {
-        let (proposal_id, approval_request) = {
+        let approval_request = {
             let guard = self.read_state();
             let PlanModeState::AwaitingReview(proposal) = guard.execution.plan_state() else {
                 return Err(MiddlewareError::InvalidPlanTransition {
@@ -380,11 +376,11 @@ impl ModeGateMiddleware {
                     reason: "trusted review requires `awaiting_review` state".to_owned(),
                 });
             };
-            (proposal.proposal_id.clone(), proposal.approval_request())
+            proposal.approval_request()
         };
 
         let decision = channel
-            .request_approval(approval_request)
+            .request_approval(approval_request.clone())
             .await
             .map_err(|err| MiddlewareError::PlanApprovalRejected {
                 reason: format!("trusted approval channel error: {err}"),
@@ -393,8 +389,10 @@ impl ModeGateMiddleware {
         let live = live_context();
 
         let mut guard = self.write_state();
+        // A denial carries no binding, so nothing later notices that it answers another proposal.
         match guard.execution.plan_state() {
-            PlanModeState::AwaitingReview(pending) if pending.proposal_id == proposal_id => {}
+            PlanModeState::AwaitingReview(pending)
+                if pending.approval_request() == approval_request => {}
             PlanModeState::Inactive
             | PlanModeState::Planning(_)
             | PlanModeState::AwaitingReview(_)

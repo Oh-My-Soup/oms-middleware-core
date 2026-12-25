@@ -425,17 +425,18 @@ impl PlanModeState {
             AgentMode::Prewalk => AgentMode::Prewalk,
         };
 
-        let model_transition = PlanModelTransition::calculate_enter(
-            request.current_model.as_ref(),
-            request.resolved_plan_model.as_ref(),
-            settings,
-            request.is_streaming,
-        );
         let pre_plan_model = if settings.restore_model_on_exit {
-            carried_pre_plan_model.or(request.current_model)
+            carried_pre_plan_model.or_else(|| request.current_model.clone())
         } else {
             None
         };
+        let model_transition = PlanModelTransition::calculate_reconcile(
+            request.current_model.as_ref(),
+            request.resolved_plan_model.as_ref(),
+            pre_plan_model.as_ref(),
+            settings,
+            request.is_streaming,
+        );
 
         let protection = PlanCompactionProtection::from_sandbox(&request.sandbox, None);
         let session = ActivePlanSession {
@@ -515,9 +516,17 @@ impl PlanModeState {
             .as_hex()
             .get(..12)
             .unwrap_or(content_digest.as_hex());
+        // Frontends match an answer to its dialog by this ID alone, so it has to differ between
+        // submissions of the same text, also if only an epoch changed.
         let proposal_id = format!(
-            "plan-proposal-{}-r{revision}-{digest_prefix}",
-            active.sandbox.slug().as_str()
+            "plan-proposal-{}-s{}-b{}-c{}-e{}.{}.{}-r{revision}-{digest_prefix}",
+            active.sandbox.slug().as_str(),
+            active.session_id.as_u64(),
+            active.branch_id.as_u64(),
+            request.logical_call_id.as_u64(),
+            request.epochs.lease_epoch.as_u64(),
+            request.epochs.policy_epoch.as_u64(),
+            request.epochs.capability_epoch.as_u64()
         );
 
         let expected_binding = AuthorizationBinding {

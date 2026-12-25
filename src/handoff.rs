@@ -242,8 +242,6 @@ impl HandoffCompaction {
         }
 
         let mut summary_text = input.summary_text.trim_end().to_owned();
-        let mut modified = false;
-
         let missing_plan_paths: Vec<&str> = input
             .protected_plan_paths
             .iter()
@@ -251,24 +249,26 @@ impl HandoffCompaction {
             .filter(|path| !path.is_empty() && !summary_text.contains(path))
             .collect();
         if !missing_plan_paths.is_empty() {
-            summary_text.push_str("\n\nProtected plan references:\n");
-            for path in &missing_plan_paths {
-                push_line(&mut summary_text, format_args!("- `{path}`"));
+            summary_text.push_str("\n\nProtected plan references:");
+            for path in missing_plan_paths {
+                summary_text.push_str("\n- `");
+                summary_text.push_str(path);
+                summary_text.push('`');
             }
-            modified = true;
         }
 
         let summary_digest = ContentDigest::sha256_of(summary_text.as_bytes());
-        let needs_artifact = input.structured_artifact.is_none() || !missing_plan_paths.is_empty();
-        if !modified && !needs_artifact {
-            return HandoffHookOutcome::Accept;
-        }
-
         let artifact = build_hook_structured_artifact(
             input,
             &summary_digest,
             input.structured_artifact.as_ref(),
         );
+        // An artifact can be there and still lack fields or describe an older summary.
+        if summary_text == input.summary_text
+            && input.structured_artifact.as_ref() == Some(&artifact)
+        {
+            return HandoffHookOutcome::Accept;
+        }
         HandoffHookOutcome::ReplaceSummary {
             summary_text,
             structured_artifact: Some(artifact),
@@ -720,7 +720,10 @@ fn build_hook_structured_artifact(
         "retained_entry_ids".to_owned(),
         serde_json::json!(input.retained_entry_ids),
     );
-    if !input.protected_plan_paths.is_empty() {
+    // An existing artifact can still have these from a plan or focus that has ended.
+    if input.protected_plan_paths.is_empty() {
+        map.remove("protected_plan_paths");
+    } else {
         map.insert(
             "protected_plan_paths".to_owned(),
             serde_json::json!(input.protected_plan_paths),
@@ -728,6 +731,8 @@ fn build_hook_structured_artifact(
     }
     if let Some(focus) = &input.focus {
         map.insert("focus".to_owned(), serde_json::Value::String(focus.clone()));
+    } else {
+        map.remove("focus");
     }
     serde_json::Value::Object(map)
 }
@@ -773,11 +778,12 @@ fn synthesize_local_handoff(
                 for block in &msg.content {
                     if let ContentBlock::ToolResult(result) = block {
                         tool_names.insert(result.tool_name.clone());
-                        match result.outcome {
-                            ToolOutcome::Completed { .. } => {
+                        match &result.outcome {
+                            ToolOutcome::Completed { output } if !output.is_error => {
                                 completed_tools = completed_tools.saturating_add(1);
                             }
-                            ToolOutcome::Failed { .. }
+                            ToolOutcome::Completed { .. }
+                            | ToolOutcome::Failed { .. }
                             | ToolOutcome::Denied { .. }
                             | ToolOutcome::Cancelled { .. }
                             | ToolOutcome::OutcomeUnknown { .. } => {

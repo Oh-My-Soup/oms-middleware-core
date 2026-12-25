@@ -227,20 +227,26 @@ impl ApprovedPlanHandoff {
 pub fn strip_inline_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
+    let mut links = LinkScanner::new();
+    // The link whose label is being read.
+    let mut open_link: Option<Link> = None;
     let mut idx = 0usize;
 
     while let Some(&ch) = chars.get(idx) {
-        if ch == '!' && chars.get(idx.saturating_add(1)) == Some(&'[') {
-            if let Some((label, next_idx)) = parse_markdown_link(&chars, idx.saturating_add(1)) {
-                out.push_str(&label);
-                idx = next_idx;
-                continue;
-            }
+        if let Some(link) = open_link.filter(|link| link.label_end == idx) {
+            open_link = None;
+            idx = link.end;
+            continue;
         }
-        if ch == '[' {
-            if let Some((label, next_idx)) = parse_markdown_link(&chars, idx) {
-                out.push_str(&label);
-                idx = next_idx;
+        let bracket = if ch == '!' {
+            idx.saturating_add(1)
+        } else {
+            idx
+        };
+        if open_link.is_none() && chars.get(bracket) == Some(&'[') {
+            open_link = links.parse(&chars, bracket);
+            if open_link.is_some() {
+                idx = bracket.saturating_add(1);
                 continue;
             }
         }
@@ -282,33 +288,70 @@ pub fn strip_inline_markdown(text: &str) -> String {
     collapsed.trim().to_owned()
 }
 
-fn parse_markdown_link(chars: &[char], open_bracket: usize) -> Option<(String, usize)> {
-    let mut cursor = open_bracket.checked_add(1)?;
-    let mut label = String::new();
-    while let Some(&ch) = chars.get(cursor) {
-        if ch == ']' {
-            break;
+/// A Markdown link or image: `[label](target)` or `[label][reference]`.
+#[derive(Clone, Copy)]
+struct Link {
+    /// Index of the `]` that ends the label.
+    label_end: usize,
+    /// Index after the whole link.
+    end: usize,
+}
+
+/// Finds the links of one text from left to right, and reads that text only once for all of them.
+struct LinkScanner {
+    labels: DelimiterScan,
+    targets: DelimiterScan,
+    references: DelimiterScan,
+}
+
+impl LinkScanner {
+    const fn new() -> Self {
+        Self {
+            labels: DelimiterScan::new(']'),
+            targets: DelimiterScan::new(')'),
+            references: DelimiterScan::new(']'),
         }
-        label.push(ch);
-        cursor = cursor.checked_add(1)?;
     }
-    if chars.get(cursor) != Some(&']') {
-        return None;
-    }
-    let after_bracket = cursor.checked_add(1)?;
-    let close_delim = match chars.get(after_bracket) {
-        Some(&'(') => ')',
-        Some(&'[') => ']',
-        _ => return None,
-    };
-    let mut end = after_bracket.checked_add(1)?;
-    while let Some(&ch) = chars.get(end) {
-        if ch == close_delim {
-            return Some((label, end.checked_add(1)?));
+
+    /// The link whose label starts at `open_bracket`, which must not shrink from call to call.
+    fn parse(&mut self, chars: &[char], open_bracket: usize) -> Option<Link> {
+        let label_end = self.labels.find(chars, open_bracket.checked_add(1)?)?;
+        let after_label = label_end.checked_add(1)?;
+        let end = match chars.get(after_label)? {
+            '(' => &mut self.targets,
+            '[' => &mut self.references,
+            _ => return None,
         }
-        end = end.checked_add(1)?;
+        .find(chars, after_label.checked_add(1)?)?;
+        Some(Link {
+            label_end,
+            end: end.checked_add(1)?,
+        })
     }
-    None
+}
+
+/// Search for one delimiter that goes on where the last search stopped.
+struct DelimiterScan {
+    delimiter: char,
+    position: usize,
+}
+
+impl DelimiterScan {
+    const fn new(delimiter: char) -> Self {
+        Self {
+            delimiter,
+            position: 0,
+        }
+    }
+
+    /// Index of the first delimiter at or after `start`, which must not shrink from call to call.
+    fn find(&mut self, chars: &[char], start: usize) -> Option<usize> {
+        self.position = self.position.max(start);
+        while *chars.get(self.position)? != self.delimiter {
+            self.position = self.position.saturating_add(1);
+        }
+        Some(self.position)
+    }
 }
 
 fn push_line(out: &mut String, args: fmt::Arguments<'_>) {
