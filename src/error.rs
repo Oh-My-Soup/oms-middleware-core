@@ -35,4 +35,20 @@ pub enum MiddlewareError {
     /// Transcript slice had no entries available to compact or hand off.
     #[error("cannot plan compaction over empty transcript history")]
     EmptyHistory,
+
+    /// Attempted an illegal Plan Mode state transition (fail closed).
+    #[error("invalid plan mode transition from `{from}` via `{action}`: {reason}")]
+    InvalidPlanTransition {
+        from: String,
+        action: String,
+        reason: String,
+    },
+
+    /// R16 trusted plan approval verification failed (binding, digest, epoch, or denial).
+    #[error("plan approval rejected: {reason}")]
+    PlanApprovalRejected { reason: String },
+
+    /// Target path escaped or did not match the exact active session plan file sandbox.
+    #[error("plan sandbox violation for `{target}`: {reason}")]
+    PlanSandboxViolation { target: String, reason: String },
 }

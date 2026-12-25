@@ -11,6 +11,8 @@ description = "Mode gate, compaction and stream rule middleware for OMS"
 async-trait = "0.1"
 oms-compaction-kernel = { path = "../oms-engine/crates/oms-compaction-kernel" }
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
+oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 regex = "1"
 serde = { version = "1", features = ["derive"] }

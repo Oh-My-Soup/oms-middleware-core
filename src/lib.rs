@@ -11,12 +11,17 @@
 //! 4. [`TtsrRuleEngine`] (`ttsr`): bounded, deterministic regex rule triggers emitting immutable
 //!    [`oms_contracts::MiddlewareProposal`]s and [`oms_contracts::PromptContribution`]s.
 //! 5. [`ModeGateMiddleware`] (`modes`): `AgentMode::{Normal, Plan, Goal, Prewalk}` tool gate.
+//! 6. [`PlanModeState`] (`plan_mode`): full typed Plan Mode lifecycle (`Inactive`, `Planning`,
+//!    `AwaitingReview`, `Approved`), exact-file `<slug>-plan.md` sandbox confinement, R16
+//!    trusted approval channel verification, `.oms/plans/<slug>.md` autosave payloads, compaction
+//!    protection metadata, [`ApprovedPlanHandoff`], and deterministic [`PlanModelTransition`].
 
 #![forbid(unsafe_code)]
 
 pub mod error;
 pub mod handoff;
 pub mod modes;
+pub mod plan_mode;
 pub mod shake;
 pub mod snapcompact;
 pub mod ttsr;
@@ -24,14 +29,27 @@ pub mod ttsr;
 pub use error::MiddlewareError;
 pub use handoff::{
     CompactionEpochBoundary, DEFAULT_HANDOFF_PROMPT, HandoffCompaction, HandoffConfig,
-    HandoffSideRequest,
+    HandoffHookInput, HandoffHookOutcome, HandoffMode, HandoffPlanRequest, HandoffSideRequest,
+    LocalHandoffRequest, LocalHandoffResult,
 };
 pub use modes::{AgentMode, ModeGateMiddleware, PrewalkTransitionSignal};
+pub use plan_mode::{
+    ActivePlanSession, ApprovePlanOutcome, ApprovedPlan, ApprovedPlanHandoff,
+    DEFAULT_PLAN_AUTOSAVE_DIR, DEFAULT_PLAN_SANDBOX_ROOT_HANDLE, EnterPlanModeOutcome,
+    EnterPlanModeRequest, ExitPlanModeOutcome, LOCAL_PLAN_ALIAS_URL, LOCAL_PLAN_SCHEME,
+    MAX_AUTOSAVE_CANDIDATES, MAX_PLAN_CONTENT_BYTES, MAX_PLAN_FEEDBACK_BYTES, MAX_PLAN_REVISIONS,
+    MAX_PLAN_SLUG_LEN, MAX_PLAN_TITLE_LEN, ModelSelectionSnapshot, PLAN_APPROVAL_TOOL_ID,
+    PlanApprovalEpochs, PlanAutosavePayload, PlanCompactionProtection, PlanHeading,
+    PlanModeSettings, PlanModeState, PlanModelTransition, PlanProposal, PlanReviewLiveContext,
+    PlanReviewOutcome, PlanSandbox, PlanSlug, PlanThinkingEffort, ResolvedPlanModel,
+    SubmitPlanProposalRequest, autosave_candidate_path, autosave_relative_path, resolve_plan_title,
+    sanitize_autosave_slug, strip_inline_markdown,
+};
 pub use shake::{
-    CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeConfig, ShakeRequest, ShakeStage,
-    estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
-    estimate_transcript_tokens, fits_hysteresis_budget, hysteresis_target_budget,
-    should_trigger_compaction,
+    CompactionOverlay, EntryOverlayAction, ShakeCompaction, ShakeCompactionResult, ShakeConfig,
+    ShakeRequest, ShakeStage, estimate_block_tokens, estimate_message_cost,
+    estimate_message_tokens, estimate_transcript_tokens, fits_hysteresis_budget,
+    hysteresis_target_budget, should_trigger_compaction,
 };
 pub use snapcompact::{
     DEFAULT_BYTE_BUDGET, DEFAULT_FRAME_BYTES_ESTIMATE, DENSE_FRAME_BYTES_ESTIMATE,

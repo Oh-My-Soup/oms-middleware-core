@@ -13,6 +13,7 @@
 //!   [`MiddlewareError::StaleSourceRevision`] and infeasible protected budgets with
 //!   [`MiddlewareError::BudgetInfeasible`].
 
+mod bridge;
 mod cost;
 mod exchanges;
 mod projection;
@@ -30,11 +31,14 @@ use oms_compaction_kernel::{
 use oms_contracts::{CanonicalMessage, ContentDigest, ProjectionConstraints};
 use serde::{Deserialize, Serialize};
 
-pub use self::cost::{
-    estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
-    estimate_transcript_tokens,
-};
 pub(crate) use self::exchanges::collect_atomic_groups;
+pub use self::{
+    bridge::ShakeCompactionResult,
+    cost::{
+        estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
+        estimate_transcript_tokens,
+    },
+};
 use self::{
     exchanges::detect_superseded_dead_weight,
     projection::{

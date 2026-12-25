@@ -18,4 +18,5 @@ negotiated_features = [
     "snapcompact_planner",
     "ttsr_rules",
     "mode_gate",
+    "plan_mode_lifecycle",
 ]
