@@ -219,6 +219,7 @@ pub struct ApprovedPlan {
     proposal: PlanProposal,
     approved_at_unix_ms: u64,
     approval_binding: AuthorizationBinding,
+    restored_mode: AgentMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     autosave_payload: Option<PlanAutosavePayload>,
 }
@@ -279,9 +280,9 @@ impl ApprovedPlan {
         self.autosave_payload.as_ref()
     }
 
-    /// Execution mode restored upon plan approval.
+    /// Execution mode entered upon plan approval.
     pub const fn restored_mode(&self) -> AgentMode {
-        self.proposal.session.previous_mode
+        self.restored_mode
     }
 
     /// Pre-plan model snapshot captured at Plan Mode entry.
@@ -397,6 +398,16 @@ impl PlanModeState {
         previous_mode: AgentMode,
         settings: &PlanModeSettings,
     ) -> Result<EnterPlanModeOutcome, MiddlewareError> {
+        self.enter_plan_mode_with_carried_model(request, previous_mode, settings, None)
+    }
+
+    pub(crate) fn enter_plan_mode_with_carried_model(
+        &mut self,
+        request: EnterPlanModeRequest,
+        previous_mode: AgentMode,
+        settings: &PlanModeSettings,
+        carried_pre_plan_model: Option<ModelSelectionSnapshot>,
+    ) -> Result<EnterPlanModeOutcome, MiddlewareError> {
         if !matches!(self, Self::Inactive | Self::Approved(_)) {
             return Err(MiddlewareError::InvalidPlanTransition {
                 from: self.state_name().to_owned(),
@@ -417,10 +428,11 @@ impl PlanModeState {
             settings,
             request.is_streaming,
         );
-        let pre_plan_model = settings
-            .restore_model_on_exit
-            .then_some(request.current_model)
-            .flatten();
+        let pre_plan_model = if settings.restore_model_on_exit {
+            carried_pre_plan_model.or(request.current_model)
+        } else {
+            None
+        };
 
         let protection = PlanCompactionProtection::from_sandbox(&request.sandbox, None);
         let session = ActivePlanSession {
@@ -553,6 +565,25 @@ impl PlanModeState {
         current_model: Option<&ModelSelectionSnapshot>,
         is_streaming: bool,
     ) -> Result<ApprovePlanOutcome, MiddlewareError> {
+        self.approve_plan_with_prewalk_target(
+            decision,
+            live_epochs,
+            settings,
+            current_model,
+            is_streaming,
+            AgentMode::Normal,
+        )
+    }
+
+    pub(crate) fn approve_plan_with_prewalk_target(
+        &mut self,
+        decision: &ApprovalDecision,
+        live_epochs: PlanApprovalEpochs,
+        settings: &PlanModeSettings,
+        current_model: Option<&ModelSelectionSnapshot>,
+        is_streaming: bool,
+        prewalk_target_mode: AgentMode,
+    ) -> Result<ApprovePlanOutcome, MiddlewareError> {
         let Self::AwaitingReview(proposal) = self else {
             return Err(MiddlewareError::InvalidPlanTransition {
                 from: self.state_name().to_owned(),
@@ -627,16 +658,17 @@ impl PlanModeState {
             is_streaming,
         );
 
+        let restored_mode = resolve_approved_mode(proposal.previous_mode(), prewalk_target_mode);
         let approved_plan = ApprovedPlan {
             proposal: proposal.as_ref().clone(),
             approved_at_unix_ms,
             approval_binding: binding.clone(),
+            restored_mode,
             autosave_payload: autosave_payload.clone(),
         };
 
         let handoff = approved_plan.to_handoff();
         let protected_plan_paths = handoff.protected_plan_paths().to_vec();
-        let restored_mode = approved_plan.restored_mode();
 
         *self = Self::Approved(Box::new(approved_plan.clone()));
 
@@ -697,6 +729,25 @@ impl PlanModeState {
         current_model: Option<&ModelSelectionSnapshot>,
         is_streaming: bool,
     ) -> Result<PlanReviewOutcome, MiddlewareError> {
+        self.apply_trusted_review_decision_with_prewalk_target(
+            decision,
+            live_epochs,
+            settings,
+            current_model,
+            is_streaming,
+            AgentMode::Normal,
+        )
+    }
+
+    pub(crate) fn apply_trusted_review_decision_with_prewalk_target(
+        &mut self,
+        decision: &ApprovalDecision,
+        live_epochs: PlanApprovalEpochs,
+        settings: &PlanModeSettings,
+        current_model: Option<&ModelSelectionSnapshot>,
+        is_streaming: bool,
+        prewalk_target_mode: AgentMode,
+    ) -> Result<PlanReviewOutcome, MiddlewareError> {
         if !matches!(self, Self::AwaitingReview(_)) {
             return Err(MiddlewareError::InvalidPlanTransition {
                 from: self.state_name().to_owned(),
@@ -707,12 +758,13 @@ impl PlanModeState {
 
         match decision {
             ApprovalDecision::ApprovedOnce { .. } | ApprovalDecision::ApprovedForScope { .. } => {
-                let outcome = self.approve_plan(
+                let outcome = self.approve_plan_with_prewalk_target(
                     decision,
                     live_epochs,
                     settings,
                     current_model,
                     is_streaming,
+                    prewalk_target_mode,
                 )?;
                 Ok(PlanReviewOutcome::Approved(Box::new(outcome)))
             }
@@ -740,6 +792,10 @@ impl PlanModeState {
 
     /// Exit Plan Mode to [`Self::Inactive`], computing the deterministic model restoration
     /// transition and restored [`AgentMode`].
+    ///
+    /// When clearing an already-approved plan (`Approved -> Inactive`), returns
+    /// [`PlanModelTransition::None`] because approval already emitted the pre-plan model
+    /// restoration transition.
     pub fn exit_plan_mode(
         &mut self,
         settings: &PlanModeSettings,
@@ -751,7 +807,7 @@ impl PlanModeState {
             Self::Inactive => (AgentMode::Normal, None),
             Self::Planning(active) => (active.previous_mode, active.pre_plan_model.as_ref()),
             Self::AwaitingReview(proposal) => (proposal.previous_mode(), proposal.pre_plan_model()),
-            Self::Approved(approved) => (approved.restored_mode(), approved.pre_plan_model()),
+            Self::Approved(approved) => (approved.restored_mode(), None),
         };
 
         let model_transition = PlanModelTransition::calculate_exit(
@@ -832,6 +888,20 @@ impl PlanModeState {
             Self::Approved(approved) => Some(approved.to_handoff()),
             Self::Inactive | Self::Planning(_) | Self::AwaitingReview(_) => None,
         }
+    }
+}
+
+const fn resolve_approved_mode(
+    previous_mode: AgentMode,
+    prewalk_target_mode: AgentMode,
+) -> AgentMode {
+    match previous_mode {
+        AgentMode::Prewalk => match prewalk_target_mode {
+            AgentMode::Goal => AgentMode::Goal,
+            AgentMode::Normal | AgentMode::Plan | AgentMode::Prewalk => AgentMode::Normal,
+        },
+        AgentMode::Goal => AgentMode::Goal,
+        AgentMode::Normal | AgentMode::Plan => AgentMode::Normal,
     }
 }
 

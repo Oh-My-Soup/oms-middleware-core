@@ -1886,6 +1886,10 @@ async fn plan_sandbox_hashline_accepts_all_valid_put_and_cut_forms_and_rejects_r
             "quoted_section_header_with_crlf",
             "[\"edit-grammar-plan.md\"#NEW]\r\nPUT <1:\r\n+# Plan\r\n+\t- item\r\n",
         ),
+        (
+            "quoted_section_header_with_space_before_tag",
+            "[\"edit-grammar-plan.md\"# 1A2B]\nPUT 1.=1:\n+# Spaced Tag\n",
+        ),
     ];
 
     for (label, patch) in valid_patches {
@@ -1928,8 +1932,16 @@ async fn plan_sandbox_hashline_accepts_all_valid_put_and_cut_forms_and_rejects_r
         ),
         ("rem_command", "[edit-grammar-plan.md#1A2B]\nREM"),
         (
+            "cut_before_rem_command",
+            "[edit-grammar-plan.md#1A2B]\nCUT 1.=1 @saved\nREM",
+        ),
+        (
             "mv_command",
             "[edit-grammar-plan.md#1A2B]\nMV other-plan.md",
+        ),
+        (
+            "quoted_mv_command",
+            "[edit-grammar-plan.md#1A2B]\nMV \"../workspace/escape.md\"",
         ),
         ("empty_put_body", "[edit-grammar-plan.md#1A2B]\nPUT 1.=2:"),
         (
@@ -2853,7 +2865,6 @@ fn handoff_compaction_does_not_block_on_early_plan_reads_and_shake_protects_only
                 mode: HandoffMode::Handoff,
                 focus: Some("keep migration order"),
                 constraints: &ProjectionConstraints::default(),
-                plan_protection: Some(&protection),
             },
             &config,
         )
@@ -3444,22 +3455,63 @@ async fn plan_sandbox_rejects_namespaced_destructive_tools_apply_patch_directive
         );
     }
 
-    // Harmless tool containing `rm` inside `format` is NOT false-positived when confined.
-    let format_inv = make_invocation(
-        session_id,
-        branch_id,
-        "format_file",
-        serde_json::json!({
-            "root_handle": DEFAULT_PLAN_SANDBOX_ROOT_HANDLE,
-            "path": sandbox.file_name(),
-            "content": "# Plan"
-        }),
-        Vec::new(),
-    );
-    assert_eq!(
-        gate.before_tool_authorize(&format_inv).await.unwrap(),
-        MiddlewareProposal::AllowUnchanged
-    );
+    // Non-allowlisted write tools (including `format_file`, `clear_file`, `wipe`, `chmod`)
+    // fail closed because Plan Mode only accepts `write_file` and `edit`.
+    for disallowed_tool in ["format_file", "clear_file", "wipe", "chmod"] {
+        gate.register_tool_class(disallowed_tool, SchedulingClass::Write);
+        let inv = make_invocation(
+            session_id,
+            branch_id,
+            disallowed_tool,
+            serde_json::json!({
+                "root_handle": DEFAULT_PLAN_SANDBOX_ROOT_HANDLE,
+                "path": sandbox.file_name(),
+                "content": "# Plan"
+            }),
+            Vec::new(),
+        );
+        assert!(
+            matches!(
+                gate.before_tool_authorize(&inv).await.unwrap(),
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "non-allowlisted write tool `{disallowed_tool}` must be hard-denied"
+        );
+    }
+
+    // Cross-tool argument mismatches (`write_file` with `patch`, `edit` with `path`) fail closed.
+    for (tool_id, args) in [
+        (
+            "write_file",
+            serde_json::json!({
+                "root_handle": DEFAULT_PLAN_SANDBOX_ROOT_HANDLE,
+                "patch": "[strict-policy-plan.md#NEW]\nPUT <1:\n+# Plan"
+            }),
+        ),
+        (
+            "edit",
+            serde_json::json!({
+                "root_handle": DEFAULT_PLAN_SANDBOX_ROOT_HANDLE,
+                "path": sandbox.file_name(),
+                "content": "# Plan"
+            }),
+        ),
+    ] {
+        let inv = make_invocation(session_id, branch_id, tool_id, args, Vec::new());
+        assert!(
+            matches!(
+                gate.before_tool_authorize(&inv).await.unwrap(),
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "cross-tool mismatch for `{tool_id}` must fail closed"
+        );
+    }
 
     // 2. Non-allowlisted keys, mixed path+patch, and apply_patch/diff smuggling fail closed.
     let bypass_args: Vec<(&str, &str, serde_json::Value)> = vec![
@@ -4058,4 +4110,494 @@ fn handoff_emit_epoch_boundary_for_hook_validates_mode_limit_ordering_and_contig
         handoff.emit_epoch_boundary_for_hook(&shake_hook_input, 10, 5, &config),
         Err(MiddlewareError::InvalidConstraint(_))
     ));
+}
+
+#[tokio::test]
+async fn approving_plan_from_prewalk_switches_to_prewalk_target_and_enables_handoff_and_writes() {
+    let temp = TempDirGuard::new("prewalk-approve-target");
+    let workspace_dir = temp.path().join("workspace");
+    let plan_dir = temp.path().join("plans");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::create_dir_all(&plan_dir).unwrap();
+
+    let session_id = SessionId::new(88);
+    let branch_id = BranchId::new(1);
+    let scope = ExecutionContextScope::Session {
+        session_id,
+        branch_id,
+    };
+    let epochs = sample_epochs();
+    let sandbox = PlanSandbox::with_default_handle(
+        &plan_dir,
+        &workspace_dir,
+        PlanSlug::parse("prewalk-approval").unwrap(),
+    )
+    .unwrap();
+
+    // 1. `approve_plan` transitions Prewalk -> default target (Normal), emits handoff, permits writes.
+    let gate = ModeGateMiddleware::new(AgentMode::Prewalk, fixture_module_identity());
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox: sandbox.clone(),
+        entered_at_unix_ms: 1_700_000_000_000,
+        current_model: None,
+        resolved_plan_model: None,
+        is_streaming: false,
+    })
+    .unwrap();
+    let proposal = gate
+        .submit_plan_proposal(SubmitPlanProposalRequest {
+            session_id,
+            branch_id,
+            turn_id: TurnId::new(1),
+            logical_call_id: LogicalCallId::new(1),
+            module_digest: ArtifactDigest::sha256_of(b"mod"),
+            supplied_title: Some("Prewalk Normal Target".to_owned()),
+            content: "# Prewalk Normal Target\n\nExecute step 1.".to_owned(),
+            submitted_at_unix_ms: 1_700_000_000_500,
+            epochs,
+        })
+        .unwrap();
+    let approved = gate
+        .approve_plan(
+            &ApprovalDecision::ApprovedOnce {
+                binding: proposal.expected_binding,
+                decided_at_unix_ms: 1_700_000_001_000,
+            },
+            epochs,
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(approved.restored_mode, AgentMode::Normal);
+    assert_eq!(approved.approved_plan.restored_mode(), AgentMode::Normal);
+    assert_eq!(gate.mode(), AgentMode::Normal);
+
+    let contribs = gate
+        .contribute_prompt(session_id, branch_id, &scope)
+        .await
+        .unwrap();
+    assert_eq!(contribs.len(), 1);
+    let handoff_text = String::from_utf8(
+        gate.load_contribution_bytes(&contribs[0].content_ref)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(handoff_text.contains("Prewalk Normal Target"));
+
+    let workspace_write = make_invocation(
+        session_id,
+        branch_id,
+        "write_file",
+        serde_json::json!({ "root_handle": "workspace", "path": "src/lib.rs", "content": "" }),
+        Vec::new(),
+    );
+    assert_eq!(
+        gate.before_tool_authorize(&workspace_write).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // 2. `apply_trusted_review_decision` honors custom `prewalk_target_mode` (Goal).
+    let goal_gate = ModeGateMiddleware::new(AgentMode::Prewalk, fixture_module_identity());
+    goal_gate.set_prewalk_target_mode(AgentMode::Goal);
+    goal_gate
+        .enter_plan_mode(EnterPlanModeRequest {
+            session_id,
+            branch_id,
+            sandbox,
+            entered_at_unix_ms: 1_700_000_002_000,
+            current_model: None,
+            resolved_plan_model: None,
+            is_streaming: false,
+        })
+        .unwrap();
+    let goal_proposal = goal_gate
+        .submit_plan_proposal(SubmitPlanProposalRequest {
+            session_id,
+            branch_id,
+            turn_id: TurnId::new(2),
+            logical_call_id: LogicalCallId::new(2),
+            module_digest: ArtifactDigest::sha256_of(b"mod"),
+            supplied_title: Some("Prewalk Goal Target".to_owned()),
+            content: "# Prewalk Goal Target\n\nExecute in Goal mode.".to_owned(),
+            submitted_at_unix_ms: 1_700_000_002_500,
+            epochs,
+        })
+        .unwrap();
+    let review = goal_gate
+        .apply_trusted_review_decision(
+            &ApprovalDecision::ApprovedOnce {
+                binding: goal_proposal.expected_binding,
+                decided_at_unix_ms: 1_700_000_003_000,
+            },
+            epochs,
+            None,
+            false,
+        )
+        .unwrap();
+    let PlanReviewOutcome::Approved(goal_approved) = review else {
+        panic!("expected Approved review outcome");
+    };
+    assert_eq!(goal_approved.restored_mode, AgentMode::Goal);
+    assert_eq!(goal_gate.mode(), AgentMode::Goal);
+    let goal_contribs = goal_gate
+        .contribute_prompt(session_id, branch_id, &scope)
+        .await
+        .unwrap();
+    assert_eq!(goal_contribs.len(), 2);
+    assert_eq!(
+        goal_gate
+            .before_tool_authorize(&workspace_write)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+}
+
+#[test]
+fn cancelling_plan_mode_from_prewalk_preserves_recorded_checklist_count() {
+    let temp = TempDirGuard::new("prewalk-cancel-checklist");
+    let workspace_dir = temp.path().join("workspace");
+    let plan_dir = temp.path().join("plans");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::create_dir_all(&plan_dir).unwrap();
+
+    let session_id = SessionId::new(89);
+    let branch_id = BranchId::new(1);
+    let epochs = sample_epochs();
+    let sandbox = PlanSandbox::with_default_handle(
+        &plan_dir,
+        &workspace_dir,
+        PlanSlug::parse("prewalk-cancel").unwrap(),
+    )
+    .unwrap();
+
+    // 1. Direct `exit_plan_mode` restores Prewalk with checklist count intact.
+    let gate = ModeGateMiddleware::new(AgentMode::Prewalk, fixture_module_identity());
+    let recorded = gate.record_plan_checklist(3);
+    assert!(recorded.ready_to_transition);
+    assert_eq!(recorded.checklist_item_count, 3);
+
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox: sandbox.clone(),
+        entered_at_unix_ms: 1_700_000_000_000,
+        current_model: None,
+        resolved_plan_model: None,
+        is_streaming: false,
+    })
+    .unwrap();
+    let exit = gate.exit_plan_mode(None, false);
+    assert_eq!(exit.restored_mode, AgentMode::Prewalk);
+    assert_eq!(gate.mode(), AgentMode::Prewalk);
+    let restored_signal = gate.prewalk_signal();
+    assert!(restored_signal.checklist_present);
+    assert_eq!(restored_signal.checklist_item_count, 3);
+    assert!(restored_signal.ready_to_transition);
+
+    // 2. Hard-denial cancellation via `apply_trusted_review_decision` also preserves checklist count.
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox,
+        entered_at_unix_ms: 1_700_000_001_000,
+        current_model: None,
+        resolved_plan_model: None,
+        is_streaming: false,
+    })
+    .unwrap();
+    let _proposal = gate
+        .submit_plan_proposal(SubmitPlanProposalRequest {
+            session_id,
+            branch_id,
+            turn_id: TurnId::new(1),
+            logical_call_id: LogicalCallId::new(1),
+            module_digest: ArtifactDigest::sha256_of(b"mod"),
+            supplied_title: None,
+            content: "# Draft\n\nCancelled draft.".to_owned(),
+            submitted_at_unix_ms: 1_700_000_001_500,
+            epochs,
+        })
+        .unwrap();
+    let outcome = gate
+        .apply_trusted_review_decision(
+            &ApprovalDecision::Denied {
+                reason: "abort plan".to_owned(),
+                hard_denial: true,
+                decided_at_unix_ms: 1_700_000_002_000,
+            },
+            epochs,
+            None,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(outcome, PlanReviewOutcome::Cancelled(_)));
+    assert_eq!(gate.mode(), AgentMode::Prewalk);
+    assert_eq!(gate.prewalk_signal().checklist_item_count, 3);
+    assert!(gate.prewalk_signal().ready_to_transition);
+}
+
+#[test]
+fn set_mode_reentry_preserves_original_pre_plan_model_and_post_approval_exit_does_not_re_restore() {
+    let temp = TempDirGuard::new("model-restore-invariants");
+    let workspace_dir = temp.path().join("workspace");
+    let plan_dir = temp.path().join("plans");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::create_dir_all(&plan_dir).unwrap();
+
+    let session_id = SessionId::new(90);
+    let branch_id = BranchId::new(1);
+    let epochs = sample_epochs();
+    let sandbox = PlanSandbox::with_default_handle(
+        &plan_dir,
+        &workspace_dir,
+        PlanSlug::parse("model-invariants").unwrap(),
+    )
+    .unwrap();
+
+    let sonnet = ModelSelectionSnapshot::new("anthropic/claude-sonnet-4-6", None, None);
+    let opus =
+        ModelSelectionSnapshot::new("anthropic/claude-opus-4-6", Some(ModelRole::Plan), None);
+    let gpt5 = ModelSelectionSnapshot::new("openai/gpt-5", None, None);
+
+    // 1. Enter Plan (sonnet -> opus) -> `set_mode(Normal)` -> re-enter Plan while still on opus
+    //    -> exit Plan must still restore the original `sonnet` model!
+    let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox: sandbox.clone(),
+        entered_at_unix_ms: 1_700_000_000_000,
+        current_model: Some(sonnet.clone()),
+        resolved_plan_model: Some(ResolvedPlanModel::for_plan_role(
+            "anthropic/claude-opus-4-6",
+        )),
+        is_streaming: false,
+    })
+    .unwrap();
+    gate.set_mode(AgentMode::Normal);
+    let reenter = gate
+        .enter_plan_mode(EnterPlanModeRequest {
+            session_id,
+            branch_id,
+            sandbox: sandbox.clone(),
+            entered_at_unix_ms: 1_700_000_001_000,
+            current_model: Some(opus.clone()),
+            resolved_plan_model: Some(ResolvedPlanModel::for_plan_role(
+                "anthropic/claude-opus-4-6",
+            )),
+            is_streaming: false,
+        })
+        .unwrap();
+    assert_eq!(reenter.session.pre_plan_model, Some(sonnet.clone()));
+    let exit_after_reenter = gate.exit_plan_mode(Some(&opus), false);
+    assert_eq!(
+        exit_after_reenter.model_transition,
+        PlanModelTransition::RestorePreviousModel {
+            model: sonnet.clone(),
+            deferred: false,
+        }
+    );
+
+    // 2. After `approve_plan` already restored `sonnet`, switching to Goal + `gpt5` and calling
+    //    `exit_plan_mode` to clear the approved plan returns `PlanModelTransition::None` and
+    //    `restored_mode == AgentMode::Goal` without clobbering `gpt5`.
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox,
+        entered_at_unix_ms: 1_700_000_002_000,
+        current_model: Some(sonnet.clone()),
+        resolved_plan_model: Some(ResolvedPlanModel::for_plan_role(
+            "anthropic/claude-opus-4-6",
+        )),
+        is_streaming: false,
+    })
+    .unwrap();
+    let proposal = gate
+        .submit_plan_proposal(SubmitPlanProposalRequest {
+            session_id,
+            branch_id,
+            turn_id: TurnId::new(1),
+            logical_call_id: LogicalCallId::new(1),
+            module_digest: ArtifactDigest::sha256_of(b"mod"),
+            supplied_title: None,
+            content: "# Approved Plan\n\nShip it.".to_owned(),
+            submitted_at_unix_ms: 1_700_000_002_500,
+            epochs,
+        })
+        .unwrap();
+    let approved = gate
+        .approve_plan(
+            &ApprovalDecision::ApprovedOnce {
+                binding: proposal.expected_binding,
+                decided_at_unix_ms: 1_700_000_003_000,
+            },
+            epochs,
+            Some(&opus),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        approved.model_transition,
+        PlanModelTransition::RestorePreviousModel {
+            model: sonnet,
+            deferred: false,
+        }
+    );
+
+    gate.set_mode(AgentMode::Goal);
+    let clear_exit = gate.exit_plan_mode(Some(&gpt5), false);
+    assert_eq!(clear_exit.previous_state_name, "approved");
+    assert_eq!(clear_exit.restored_mode, AgentMode::Goal);
+    assert_eq!(clear_exit.model_transition, PlanModelTransition::None);
+    assert_eq!(gate.mode(), AgentMode::Goal);
+    assert_eq!(gate.plan_state(), PlanModeState::Inactive);
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_directory_symlink_swap_into_workspace_fails_closed_on_write_resolution() {
+    use std::os::unix::fs::symlink;
+
+    let temp = TempDirGuard::new("parent-symlink-swap");
+    let workspace_dir = temp.path().join("workspace");
+    let workspace_plans = workspace_dir.join("plans");
+    let parent_dir = temp.path().join("session-parent");
+    let plan_dir = parent_dir.join("plans");
+    std::fs::create_dir_all(&workspace_plans).unwrap();
+    std::fs::create_dir_all(&plan_dir).unwrap();
+
+    let sandbox = PlanSandbox::with_default_handle(
+        &plan_dir,
+        &workspace_dir,
+        PlanSlug::parse("swap-guard").unwrap(),
+    )
+    .unwrap();
+    let handle = sandbox.sandbox_root_handle().clone();
+
+    // Baseline succeeds before any parent swap.
+    assert!(
+        sandbox
+            .resolve_writable_target(sandbox.file_name(), Some(&handle))
+            .is_ok()
+    );
+
+    // Replace `session-parent` with a symlink pointing directly into `workspace`.
+    std::fs::remove_dir_all(&parent_dir).unwrap();
+    symlink(&workspace_dir, &parent_dir).unwrap();
+
+    // 1. Existing swapped directory (`workspace/plans`) fails closed in write resolution & confinement.
+    assert!(matches!(
+        sandbox.resolve_writable_target(sandbox.file_name(), Some(&handle)),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+    let swapped_candidate = workspace_plans.join(sandbox.file_name());
+    assert!(matches!(
+        sandbox.verify_on_disk_confinement(&swapped_candidate),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+
+    // 2. Even if the leaf `plans/` dir inside `workspace/` is absent, ancestor drift still fails closed.
+    std::fs::remove_dir_all(&workspace_plans).unwrap();
+    assert!(matches!(
+        sandbox.resolve_writable_target(sandbox.file_name(), Some(&handle)),
+        Err(MiddlewareError::PlanSandboxViolation { .. })
+    ));
+}
+
+#[test]
+fn failed_or_denied_plan_reads_do_not_displace_earlier_successful_plan_read() {
+    let temp = TempDirGuard::new("failed-plan-read-protection");
+    let workspace_dir = temp.path().join("workspace");
+    let plan_dir = temp.path().join("plans");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::create_dir_all(&plan_dir).unwrap();
+
+    let sandbox = PlanSandbox::with_default_handle(
+        &plan_dir,
+        &workspace_dir,
+        PlanSlug::parse("failed-read-guard").unwrap(),
+    )
+    .unwrap();
+    let protection = PlanCompactionProtection::from_sandbox(&sandbox, None);
+
+    // Entry 1-2: successful read of the plan; Entry 3-4: failed (`is_error: true`) read;
+    // Entry 5-6: denied read. Protection MUST keep entries 1 & 2, NOT 3-4 or 5-6!
+    let messages = vec![
+        read_tool_call_message(1, 10, serde_json::json!({ "path": sandbox.local_url() })),
+        read_tool_result_message(
+            2,
+            10,
+            "# Valid Plan\n\nStep 1: migrate",
+            serde_json::json!({}),
+        ),
+        read_tool_call_message(3, 11, serde_json::json!({ "path": sandbox.local_url() })),
+        CanonicalMessage {
+            entry_id: 4,
+            parent_entry_id: Some(3),
+            turn_id: TurnId::new(4),
+            role: MessageRole::Tool,
+            content: vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::new(11),
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name: "read_file".to_owned(),
+                outcome: ToolOutcome::Completed {
+                    output: ToolOutput {
+                        content_blocks: vec![ContentBlock::Text {
+                            text: "EACCES".to_owned(),
+                        }],
+                        details_json: serde_json::json!({ "error": "EACCES" }),
+                        is_error: true,
+                        artifacts: Vec::new(),
+                    },
+                },
+            })],
+            created_at_unix_ms: 1_700_000_000_004,
+            injection_receipts: Vec::new(),
+        },
+        read_tool_call_message(5, 12, serde_json::json!({ "path": sandbox.local_url() })),
+        CanonicalMessage {
+            entry_id: 6,
+            parent_entry_id: Some(5),
+            turn_id: TurnId::new(6),
+            role: MessageRole::Tool,
+            content: vec![ContentBlock::ToolResult(ToolResultBlock {
+                logical_call_id: LogicalCallId::new(12),
+                provider_call_id: None,
+                provider_item_id: None,
+                tool_name: "read_file".to_owned(),
+                outcome: ToolOutcome::Denied {
+                    reason: "denied".to_owned(),
+                    hard_denial: true,
+                },
+            })],
+            created_at_unix_ms: 1_700_000_000_006,
+            injection_receipts: Vec::new(),
+        },
+    ];
+
+    assert_eq!(
+        protection.protected_spans_for_messages(&messages),
+        vec![
+            SpanRange {
+                start_entry: 1,
+                end_entry: 1,
+            },
+            SpanRange {
+                start_entry: 2,
+                end_entry: 2,
+            },
+        ]
+    );
+
+    // When only failed reads exist, nothing is protected.
+    let only_failed = &messages[2..];
+    assert_eq!(
+        protection.protected_spans_for_messages(only_failed),
+        Vec::new()
+    );
 }

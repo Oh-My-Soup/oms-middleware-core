@@ -156,11 +156,19 @@ pub(super) fn open_sandbox_dir(
     match ConfinedRoot::open(canonical_dir) {
         Ok(confined) => Ok(Some(confined)),
         Err(FsSafeError::NotFound { .. }) if allow_missing => {
-            let _resolved = resolve_canonical_with_existing_ancestor(
+            let resolved = resolve_canonical_with_existing_ancestor(
                 canonical_dir,
                 target_display,
                 "session_plan_dir",
             )?;
+            if resolved != canonical_dir {
+                return Err(MiddlewareError::PlanSandboxViolation {
+                    target: target_display.to_owned(),
+                    reason:
+                        "session plan directory canonical path drifted from confined sandbox root"
+                            .to_owned(),
+                });
+            }
             Ok(None)
         }
         Err(err) => Err(MiddlewareError::PlanSandboxViolation {

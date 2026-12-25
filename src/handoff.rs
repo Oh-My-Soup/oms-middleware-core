@@ -104,7 +104,6 @@ pub struct HandoffPlanRequest<'a> {
     pub mode: HandoffMode,
     pub focus: Option<&'a str>,
     pub constraints: &'a ProjectionConstraints,
-    pub plan_protection: Option<&'a PlanCompactionProtection>,
 }
 
 /// Borrowed request inputs for offline deterministic local-handoff synthesis.
@@ -388,7 +387,6 @@ impl HandoffCompaction {
             mode: HandoffMode::LocalHandoff,
             focus: req.focus,
             constraints: req.constraints,
-            plan_protection: req.plan_protection,
         };
         let side_request = self.build_side_request_for_mode(&plan_req, config)?;
 

@@ -4,7 +4,7 @@ use oms_contracts::{CapabilitySpec, RelativeResourcePath, ResourceHandleId};
 
 use crate::error::MiddlewareError;
 
-/// Allowed top-level argument keys for `write_file` / `write` invocations.
+/// Allowed top-level argument keys for `write_file` invocations.
 const WRITE_FILE_ALLOWED_KEYS: &[&str] = &[
     "root_handle",
     "path",
@@ -16,88 +16,44 @@ const WRITE_FILE_ALLOWED_KEYS: &[&str] = &[
 /// Allowed top-level argument keys for Hashline `edit` invocations.
 const EDIT_ALLOWED_KEYS: &[&str] = &["root_handle", "patch"];
 
-/// Destructive verb tokens denied in any segment of a Write tool identifier.
-const DESTRUCTIVE_TOKENS: &[&str] = &[
-    "delete", "remove", "rm", "rename", "move", "mv", "unlink", "truncate", "rmdir", "erase",
-    "purge", "destroy",
-];
-
-/// Unambiguous long destructive verbs caught even in compound all-lowercase identifiers
-/// (e.g. `deletefile`, `filedelete`, `unlinkfile`, `truncatefile`).
-const UNAMBIGUOUS_DESTRUCTIVE_SUBSTRINGS: &[&str] = &[
-    "delete", "remove", "rename", "unlink", "truncate", "rmdir", "destroy",
-];
-
-/// Returns `true` if `tool_id` contains any destructive verb token across separator boundaries
-/// (`/`, `:`, `.`, `_`, `-`, whitespace, `@`, `#`) or `camelCase`/`PascalCase` word boundaries.
-pub(super) fn is_destructive_tool_id(tool_id: &str) -> bool {
-    tokenize_identifier(tool_id).iter().any(|token| {
-        DESTRUCTIVE_TOKENS.contains(&token.as_str())
-            || UNAMBIGUOUS_DESTRUCTIVE_SUBSTRINGS
-                .iter()
-                .any(|verb| token.starts_with(verb) || token.ends_with(verb))
-    })
-}
-
-/// Split an identifier into lowercase semantic words across separators and camelCase boundaries.
-fn tokenize_identifier(raw: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for segment in raw.split(['/', ':', '.', '_', '-', ' ', '\t', '@', '#']) {
-        if segment.is_empty() {
-            continue;
-        }
-        let chars: Vec<char> = segment.chars().collect();
-        let mut current = String::new();
-        for (idx, &ch) in chars.iter().enumerate() {
-            let prev = idx.checked_sub(1).and_then(|pos| chars.get(pos)).copied();
-            let next = idx.checked_add(1).and_then(|pos| chars.get(pos)).copied();
-            let starts_new_word = ch.is_ascii_uppercase()
-                && !current.is_empty()
-                && (prev.is_some_and(|prev_ch| {
-                    prev_ch.is_ascii_lowercase() || prev_ch.is_ascii_digit()
-                }) || (prev.is_some_and(|prev_ch| prev_ch.is_ascii_uppercase())
-                    && next.is_some_and(|next_ch| next_ch.is_ascii_lowercase())));
-            if starts_new_word {
-                tokens.push(current);
-                current = String::new();
-            }
-            current.push(ch.to_ascii_lowercase());
-        }
-        if !current.is_empty() {
-            tokens.push(current);
-        }
-    }
-    tokens
-}
-
-/// Validate top-level write arguments strictly against the `write_file` or `edit` allow-lists.
+/// Validate write tool identity and top-level arguments strictly against the `write_file` or
+/// `edit` allow-lists.
 ///
 /// Accepts ONLY:
-/// - `write_file` shape: keys subset of `["root_handle", "path", "content", "create_parents", "overwrite"]`;
-/// - `edit` shape: keys subset of `["root_handle", "patch"]`.
+/// - `tool_id == "write_file"` with `path` (and keys subset of `WRITE_FILE_ALLOWED_KEYS`);
+/// - `tool_id == "edit"` with `patch` (and keys subset of `EDIT_ALLOWED_KEYS`).
 ///
-/// Any unknown key, destructive/multi-target key, mixed `path` + `patch`, or mistyped scalar
-/// fails closed.
-pub(super) fn validate_write_arguments(
+/// Any other write tool name (including `clear_file`, `wipe`, `chmod`, `delete_file`, etc.),
+/// cross-tool argument mismatch, unknown key, or mistyped scalar fails closed.
+pub(super) fn validate_write_tool_and_arguments(
+    tool_id: &str,
     args_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), MiddlewareError> {
-    let has_file_target = args_obj.contains_key("path");
-    let has_hashline_patch = args_obj.contains_key("patch");
-    let allowed_keys = match (has_file_target, has_hashline_patch) {
-        (true, false) => WRITE_FILE_ALLOWED_KEYS,
-        (false, true) => EDIT_ALLOWED_KEYS,
-        (true, true) => {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: "patch".to_owned(),
-                reason: "write arguments must not combine `path` and `patch` in one invocation"
-                    .to_owned(),
-            });
+    let allowed_keys = match tool_id {
+        "write_file" => {
+            if !args_obj.contains_key("path") {
+                return Err(MiddlewareError::PlanSandboxViolation {
+                    target: "path".to_owned(),
+                    reason: "`write_file` arguments must include `path`".to_owned(),
+                });
+            }
+            WRITE_FILE_ALLOWED_KEYS
         }
-        (false, false) => {
+        "edit" => {
+            if !args_obj.contains_key("patch") {
+                return Err(MiddlewareError::PlanSandboxViolation {
+                    target: "patch".to_owned(),
+                    reason: "`edit` arguments must include `patch`".to_owned(),
+                });
+            }
+            EDIT_ALLOWED_KEYS
+        }
+        other => {
             return Err(MiddlewareError::PlanSandboxViolation {
-                target: "arguments".to_owned(),
-                reason: "write arguments must include `path` (write_file) or `patch` (edit)"
-                    .to_owned(),
+                target: other.to_owned(),
+                reason: format!(
+                    "tool `{other}` is not allowed for confined Plan Mode writes (only `write_file` and `edit` are permitted)"
+                ),
             });
         }
     };

@@ -4,9 +4,7 @@ use oms_contracts::{SchedulingClass, ToolInvocation};
 
 use crate::{
     modes::AgentMode,
-    plan_mode::{
-        ActivePlanSession, ApprovedPlan, ModelSelectionSnapshot, PlanModeState, PlanProposal,
-    },
+    plan_mode::{ModelSelectionSnapshot, PlanModeState},
 };
 
 /// State carried across non-active-planning modes so an approved plan and any unrestored
@@ -14,26 +12,14 @@ use crate::{
 /// are never silently dropped.
 #[derive(Debug, Default)]
 pub(super) struct InactivePlanCarry {
-    pub(super) approved_plan: Option<Box<ApprovedPlan>>,
+    pub(super) plan: PlanModeState,
     pub(super) pending_pre_plan_model: Option<ModelSelectionSnapshot>,
-}
-
-/// Sub-state active while [`AgentMode::Plan`] is enforced (`CS-83`).
-#[derive(Debug)]
-pub(super) enum ActivePlanPhase {
-    /// Read-only Plan Mode without an active writable plan sandbox.
-    Bare(InactivePlanCarry),
-    /// Actively exploring read-only and drafting `<slug>-plan.md` inside the sandbox.
-    Planning(Box<ActivePlanSession>),
-    /// Plan proposal submitted and frozen awaiting R16 trusted review.
-    AwaitingReview(Box<PlanProposal>),
 }
 
 /// Unified execution mode and Plan Mode lifecycle state (`CS-83`).
 ///
-/// Storing the active mode and plan phase inside one enum prevents `AgentMode` and
-/// `PlanModeState` from drifting apart and guarantees leaving Plan Mode never loses
-/// `pre_plan_model`.
+/// Embeds [`PlanModeState`] directly so read-only queries borrow without cloning plan payloads
+/// and lifecycle transitions invoke [`PlanModeState`] methods in place.
 #[derive(Debug)]
 pub(super) enum GateExecutionState {
     Normal(InactivePlanCarry),
@@ -42,19 +28,31 @@ pub(super) enum GateExecutionState {
         checklist_items: usize,
         carry: InactivePlanCarry,
     },
-    Plan(ActivePlanPhase),
+    Plan {
+        plan: PlanModeState,
+        prewalk_checklist_items: usize,
+        pending_pre_plan_model: Option<ModelSelectionSnapshot>,
+    },
 }
 
 impl GateExecutionState {
-    pub(super) fn from_mode(mode: AgentMode, carry: InactivePlanCarry) -> Self {
+    pub(super) fn from_mode(
+        mode: AgentMode,
+        prewalk_checklist_items: usize,
+        carry: InactivePlanCarry,
+    ) -> Self {
         match mode {
             AgentMode::Normal => Self::Normal(carry),
             AgentMode::Goal => Self::Goal(carry),
             AgentMode::Prewalk => Self::Prewalk {
-                checklist_items: 0,
+                checklist_items: prewalk_checklist_items,
                 carry,
             },
-            AgentMode::Plan => Self::Plan(ActivePlanPhase::Bare(carry)),
+            AgentMode::Plan => Self::Plan {
+                plan: carry.plan,
+                prewalk_checklist_items,
+                pending_pre_plan_model: carry.pending_pre_plan_model,
+            },
         }
     }
 
@@ -63,7 +61,7 @@ impl GateExecutionState {
             Self::Normal(_) => AgentMode::Normal,
             Self::Goal(_) => AgentMode::Goal,
             Self::Prewalk { .. } => AgentMode::Prewalk,
-            Self::Plan(_) => AgentMode::Plan,
+            Self::Plan { .. } => AgentMode::Plan,
         }
     }
 
@@ -72,42 +70,87 @@ impl GateExecutionState {
             Self::Prewalk {
                 checklist_items, ..
             } => *checklist_items,
-            Self::Normal(_) | Self::Goal(_) | Self::Plan(_) => 0,
+            Self::Normal(_) | Self::Goal(_) | Self::Plan { .. } => 0,
         }
     }
 
-    pub(super) fn plan_state_snapshot(&self) -> PlanModeState {
+    pub(super) const fn saved_prewalk_checklist_items(&self) -> usize {
         match self {
-            Self::Plan(ActivePlanPhase::Planning(active)) => {
-                PlanModeState::Planning(active.clone())
+            Self::Plan {
+                prewalk_checklist_items,
+                ..
+            } => *prewalk_checklist_items,
+            Self::Prewalk {
+                checklist_items, ..
+            } => *checklist_items,
+            Self::Normal(_) | Self::Goal(_) => 0,
+        }
+    }
+
+    pub(super) const fn plan_state(&self) -> &PlanModeState {
+        match self {
+            Self::Normal(carry) | Self::Goal(carry) | Self::Prewalk { carry, .. } => &carry.plan,
+            Self::Plan { plan, .. } => plan,
+        }
+    }
+
+    pub(super) fn plan_state_mut(&mut self) -> &mut PlanModeState {
+        match self {
+            Self::Normal(carry) | Self::Goal(carry) | Self::Prewalk { carry, .. } => {
+                &mut carry.plan
             }
-            Self::Plan(ActivePlanPhase::AwaitingReview(proposal)) => {
-                PlanModeState::AwaitingReview(proposal.clone())
+            Self::Plan { plan, .. } => plan,
+        }
+    }
+
+    pub(super) const fn pending_pre_plan_model(&self) -> Option<&ModelSelectionSnapshot> {
+        match self {
+            Self::Normal(carry) | Self::Goal(carry) | Self::Prewalk { carry, .. } => {
+                carry.pending_pre_plan_model.as_ref()
             }
-            Self::Plan(ActivePlanPhase::Bare(carry))
-            | Self::Normal(carry)
-            | Self::Goal(carry)
-            | Self::Prewalk { carry, .. } => match &carry.approved_plan {
-                Some(approved) => PlanModeState::Approved(approved.clone()),
-                None => PlanModeState::Inactive,
-            },
+            Self::Plan {
+                pending_pre_plan_model,
+                ..
+            } => pending_pre_plan_model.as_ref(),
+        }
+    }
+
+    pub(super) fn take_pending_pre_plan_model(&mut self) -> Option<ModelSelectionSnapshot> {
+        match self {
+            Self::Normal(carry) | Self::Goal(carry) | Self::Prewalk { carry, .. } => {
+                carry.pending_pre_plan_model.take()
+            }
+            Self::Plan {
+                pending_pre_plan_model,
+                ..
+            } => pending_pre_plan_model.take(),
         }
     }
 
     pub(super) fn take_carry_for_mode_switch(&mut self) -> InactivePlanCarry {
         let placeholder = Self::Normal(InactivePlanCarry::default());
         match std::mem::replace(self, placeholder) {
-            Self::Normal(carry)
-            | Self::Goal(carry)
-            | Self::Prewalk { carry, .. }
-            | Self::Plan(ActivePlanPhase::Bare(carry)) => carry,
-            Self::Plan(ActivePlanPhase::Planning(active)) => InactivePlanCarry {
-                approved_plan: None,
-                pending_pre_plan_model: active.pre_plan_model,
-            },
-            Self::Plan(ActivePlanPhase::AwaitingReview(proposal)) => InactivePlanCarry {
-                approved_plan: None,
-                pending_pre_plan_model: proposal.session.pre_plan_model,
+            Self::Normal(carry) | Self::Goal(carry) | Self::Prewalk { carry, .. } => carry,
+            Self::Plan {
+                plan,
+                pending_pre_plan_model,
+                ..
+            } => match plan {
+                PlanModeState::Planning(active) => InactivePlanCarry {
+                    plan: PlanModeState::Inactive,
+                    pending_pre_plan_model: active.pre_plan_model.or(pending_pre_plan_model),
+                },
+                PlanModeState::AwaitingReview(proposal) => InactivePlanCarry {
+                    plan: PlanModeState::Inactive,
+                    pending_pre_plan_model: proposal
+                        .session
+                        .pre_plan_model
+                        .or(pending_pre_plan_model),
+                },
+                PlanModeState::Inactive | PlanModeState::Approved(_) => InactivePlanCarry {
+                    plan,
+                    pending_pre_plan_model,
+                },
             },
         }
     }
@@ -125,10 +168,10 @@ pub(super) fn evaluate_plan_write_for_state(
     invocation: &ToolInvocation,
 ) -> PlanWriteVerdict {
     match (execution, class) {
-        (GateExecutionState::Plan(phase), SchedulingClass::Write) => {
-            evaluate_plan_sandbox_write(phase, invocation)
+        (GateExecutionState::Plan { plan, .. }, SchedulingClass::Write) => {
+            evaluate_plan_sandbox_write(plan, invocation)
         }
-        (GateExecutionState::Plan(_), SchedulingClass::Read | SchedulingClass::Exec)
+        (GateExecutionState::Plan { .. }, SchedulingClass::Read | SchedulingClass::Exec)
         | (
             GateExecutionState::Normal(_)
             | GateExecutionState::Goal(_)
@@ -139,17 +182,17 @@ pub(super) fn evaluate_plan_write_for_state(
 }
 
 fn evaluate_plan_sandbox_write(
-    phase: &ActivePlanPhase,
+    plan: &PlanModeState,
     invocation: &ToolInvocation,
 ) -> PlanWriteVerdict {
-    match phase {
-        ActivePlanPhase::Bare(_) => PlanWriteVerdict::NotApplicable,
-        ActivePlanPhase::AwaitingReview(proposal) => PlanWriteVerdict::Denied(format!(
+    match plan {
+        PlanModeState::Inactive | PlanModeState::Approved(_) => PlanWriteVerdict::NotApplicable,
+        PlanModeState::AwaitingReview(proposal) => PlanWriteVerdict::Denied(format!(
             "Plan mode denies Write tool `{}` while plan `{}` is frozen awaiting trusted review",
             invocation.tool_id,
             proposal.sandbox().file_name()
         )),
-        ActivePlanPhase::Planning(active) => {
+        PlanModeState::Planning(active) => {
             if invocation.session_id != active.session_id
                 || invocation.branch_id != active.branch_id
             {

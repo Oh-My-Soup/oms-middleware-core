@@ -14,6 +14,8 @@
 
 mod blob_cache;
 mod state;
+#[cfg(test)]
+mod tests;
 
 use std::{
     collections::BTreeMap,
@@ -32,8 +34,7 @@ use serde::{Deserialize, Serialize};
 use self::{
     blob_cache::ContributionBlobCache,
     state::{
-        ActivePlanPhase, GateExecutionState, InactivePlanCarry, PlanWriteVerdict,
-        evaluate_plan_write_for_state,
+        GateExecutionState, InactivePlanCarry, PlanWriteVerdict, evaluate_plan_write_for_state,
     },
 };
 use crate::{
@@ -136,6 +137,7 @@ impl ModeGateMiddleware {
             state: RwLock::new(ModeGateState {
                 execution: GateExecutionState::from_mode(
                     initial_mode,
+                    0,
                     InactivePlanCarry::default(),
                 ),
                 prewalk_target_mode: AgentMode::Normal,
@@ -169,8 +171,9 @@ impl ModeGateMiddleware {
     /// Transition explicitly to `new_mode`.
     ///
     /// Leaving an active `Planning` or `AwaitingReview` phase preserves `pre_plan_model` so a
-    /// subsequent [`Self::exit_plan_mode`] still returns the model restoration transition;
-    /// already-approved plans remain available across non-Plan modes.
+    /// subsequent [`Self::exit_plan_mode`] or re-entry via [`Self::enter_plan_mode`] still
+    /// restores the original pre-plan model; already-approved plans remain available across
+    /// non-Plan modes.
     pub fn set_mode(&self, new_mode: AgentMode) {
         let mut guard = self.write_state();
         if guard.execution.mode() == new_mode {
@@ -183,7 +186,7 @@ impl ModeGateMiddleware {
             return;
         }
         let carry = guard.execution.take_carry_for_mode_switch();
-        guard.execution = GateExecutionState::from_mode(new_mode, carry);
+        guard.execution = GateExecutionState::from_mode(new_mode, 0, carry);
     }
 
     /// Transition explicitly to `new_mode` and immediately compute any resulting
@@ -218,7 +221,7 @@ impl ModeGateMiddleware {
                 is_streaming,
             )
         };
-        guard.execution = GateExecutionState::from_mode(new_mode, carry);
+        guard.execution = GateExecutionState::from_mode(new_mode, 0, carry);
         transition
     }
 
@@ -234,23 +237,39 @@ impl ModeGateMiddleware {
 
     /// Return a snapshot of the current [`PlanModeState`].
     pub fn plan_state(&self) -> PlanModeState {
-        self.read_state().execution.plan_state_snapshot()
+        self.read_state().execution.plan_state().clone()
     }
 
     /// Enter Plan Mode (`Inactive | Approved -> Planning`), recording the gate's own current
-    /// [`AgentMode`] as the mode to restore on exit and enabling the exact-file writable plan
-    /// sandbox exception.
+    /// [`AgentMode`] (and any `Prewalk` checklist count) for cancellation restoration and
+    /// enabling the exact-file writable plan sandbox exception.
+    ///
+    /// If a prior `set_mode` escape left an unrestored `pending_pre_plan_model`, it is carried
+    /// forward into the new planning session so the original pre-plan model is never lost.
     pub fn enter_plan_mode(
         &self,
         request: EnterPlanModeRequest,
     ) -> Result<EnterPlanModeOutcome, MiddlewareError> {
         let mut guard = self.write_state();
         let previous_mode = guard.execution.mode();
-        let mut plan_state = guard.execution.plan_state_snapshot();
+        let prewalk_checklist_items = guard.execution.prewalk_checklist_items();
+        let carried_pre_plan_model = guard.execution.pending_pre_plan_model().cloned();
         let settings = guard.plan_settings.clone();
-        let outcome = plan_state.enter_plan_mode(request, previous_mode, &settings)?;
-        guard.execution =
-            GateExecutionState::Plan(ActivePlanPhase::Planning(Box::new(outcome.session.clone())));
+        let outcome = guard
+            .execution
+            .plan_state_mut()
+            .enter_plan_mode_with_carried_model(
+                request,
+                previous_mode,
+                &settings,
+                carried_pre_plan_model,
+            )?;
+        let active_plan = std::mem::take(guard.execution.plan_state_mut());
+        guard.execution = GateExecutionState::Plan {
+            plan: active_plan,
+            prewalk_checklist_items,
+            pending_pre_plan_model: None,
+        };
         Ok(outcome)
     }
 
@@ -262,17 +281,16 @@ impl ModeGateMiddleware {
         &self,
         request: SubmitPlanProposalRequest,
     ) -> Result<PlanProposal, MiddlewareError> {
-        let mut guard = self.write_state();
-        let mut plan_state = guard.execution.plan_state_snapshot();
-        let proposal = plan_state.submit_plan_proposal(request)?;
-        guard.execution =
-            GateExecutionState::Plan(ActivePlanPhase::AwaitingReview(Box::new(proposal.clone())));
-        Ok(proposal)
+        self.write_state()
+            .execution
+            .plan_state_mut()
+            .submit_plan_proposal(request)
     }
 
     /// Approve the pending plan proposal from a verified R16 [`ApprovalDecision`]
-    /// (`AwaitingReview -> Approved`), restoring the pre-plan [`AgentMode`] and computing
-    /// model-restoration + optional autosave payloads.
+    /// (`AwaitingReview -> Approved`), entering the target execution [`AgentMode`] (switching
+    /// `Prewalk` to `prewalk_target_mode`) and computing model-restoration + optional autosave
+    /// payloads.
     pub fn approve_plan(
         &self,
         decision: &ApprovalDecision,
@@ -281,20 +299,26 @@ impl ModeGateMiddleware {
         is_streaming: bool,
     ) -> Result<ApprovePlanOutcome, MiddlewareError> {
         let mut guard = self.write_state();
-        let mut plan_state = guard.execution.plan_state_snapshot();
         let settings = guard.plan_settings.clone();
-        let outcome = plan_state.approve_plan(
-            decision,
-            live_epochs,
-            &settings,
-            current_model,
-            is_streaming,
-        )?;
+        let prewalk_target = guard.prewalk_target_mode;
+        let outcome = guard
+            .execution
+            .plan_state_mut()
+            .approve_plan_with_prewalk_target(
+                decision,
+                live_epochs,
+                &settings,
+                current_model,
+                is_streaming,
+                prewalk_target,
+            )?;
         self.record_approved_handoff_blob(&mut guard, &outcome.handoff);
+        let approved_plan = std::mem::take(guard.execution.plan_state_mut());
         guard.execution = GateExecutionState::from_mode(
             outcome.restored_mode,
+            0,
             InactivePlanCarry {
-                approved_plan: Some(Box::new(outcome.approved_plan.clone())),
+                plan: approved_plan,
                 pending_pre_plan_model: None,
             },
         );
@@ -307,12 +331,10 @@ impl ModeGateMiddleware {
         &self,
         feedback: impl Into<String>,
     ) -> Result<ActivePlanSession, MiddlewareError> {
-        let mut guard = self.write_state();
-        let mut plan_state = guard.execution.plan_state_snapshot();
-        let session = plan_state.reject_plan_with_feedback(feedback)?;
-        guard.execution =
-            GateExecutionState::Plan(ActivePlanPhase::Planning(Box::new(session.clone())));
-        Ok(session)
+        self.write_state()
+            .execution
+            .plan_state_mut()
+            .reject_plan_with_feedback(feedback)
     }
 
     /// Apply a verified R16 [`ApprovalDecision`] to the pending proposal (`Approved` /
@@ -350,15 +372,9 @@ impl ModeGateMiddleware {
     {
         let (proposal_id, approval_request) = {
             let guard = self.read_state();
-            let GateExecutionState::Plan(ActivePlanPhase::AwaitingReview(proposal)) =
-                &guard.execution
-            else {
+            let PlanModeState::AwaitingReview(proposal) = guard.execution.plan_state() else {
                 return Err(MiddlewareError::InvalidPlanTransition {
-                    from: guard
-                        .execution
-                        .plan_state_snapshot()
-                        .state_name()
-                        .to_owned(),
+                    from: guard.execution.plan_state().state_name().to_owned(),
                     action: "review_plan_via_trusted_channel".to_owned(),
                     reason: "trusted review requires `awaiting_review` state".to_owned(),
                 });
@@ -376,21 +392,16 @@ impl ModeGateMiddleware {
         let live = live_context();
 
         let mut guard = self.write_state();
-        match &guard.execution {
-            GateExecutionState::Plan(ActivePlanPhase::AwaitingReview(pending))
-                if pending.proposal_id == proposal_id => {}
-            GateExecutionState::Plan(
-                ActivePlanPhase::AwaitingReview(_)
-                | ActivePlanPhase::Planning(_)
-                | ActivePlanPhase::Bare(_),
-            )
-            | GateExecutionState::Normal(_)
-            | GateExecutionState::Goal(_)
-            | GateExecutionState::Prewalk { .. } => {
+        match guard.execution.plan_state() {
+            PlanModeState::AwaitingReview(pending) if pending.proposal_id == proposal_id => {}
+            PlanModeState::Inactive
+            | PlanModeState::Planning(_)
+            | PlanModeState::AwaitingReview(_)
+            | PlanModeState::Approved(_) => {
                 return Err(MiddlewareError::PlanApprovalRejected {
                     reason: format!(
                         "pending plan proposal changed while awaiting trusted review (current state: `{}`)",
-                        guard.execution.plan_state_snapshot().state_name()
+                        guard.execution.plan_state().state_name()
                     ),
                 });
             }
@@ -406,8 +417,11 @@ impl ModeGateMiddleware {
     }
 
     /// Exit Plan Mode to [`PlanModeState::Inactive`], restoring the pre-plan [`AgentMode`]
-    /// and returning the deterministic exit [`PlanModelTransition`].
+    /// (and any preserved `Prewalk` checklist count) and returning the deterministic exit
+    /// [`PlanModelTransition`].
     ///
+    /// When clearing an already-approved plan after [`Self::approve_plan`] has already restored
+    /// the pre-plan model, returns [`PlanModelTransition::None`] and the gate's current mode.
     /// Also honors any pending `pre_plan_model` preserved if the caller previously switched away
     /// from Plan Mode via [`Self::set_mode`].
     pub fn exit_plan_mode(
@@ -417,68 +431,40 @@ impl ModeGateMiddleware {
     ) -> ExitPlanModeOutcome {
         let mut guard = self.write_state();
         let settings = guard.plan_settings.clone();
-        let was_plan_mode = guard.execution.mode() == AgentMode::Plan;
         let current_mode = guard.execution.mode();
-
-        let (previous_state_name, restored_mode, pre_plan_model) = match &mut guard.execution {
-            GateExecutionState::Plan(ActivePlanPhase::Planning(active)) => (
-                "planning",
-                active.previous_mode,
-                active.pre_plan_model.clone(),
-            ),
-            GateExecutionState::Plan(ActivePlanPhase::AwaitingReview(proposal)) => (
-                "awaiting_review",
-                proposal.previous_mode(),
-                proposal.pre_plan_model().cloned(),
-            ),
-            GateExecutionState::Plan(ActivePlanPhase::Bare(carry))
-            | GateExecutionState::Normal(carry)
-            | GateExecutionState::Goal(carry)
-            | GateExecutionState::Prewalk { carry, .. } => {
-                let pending = carry.pending_pre_plan_model.take();
-                match carry.approved_plan.take() {
-                    Some(approved) => (
-                        "approved",
-                        approved.restored_mode(),
-                        pending.or_else(|| approved.pre_plan_model().cloned()),
-                    ),
-                    None => ("inactive", AgentMode::Normal, pending),
-                }
-            }
-        };
-
-        let model_transition = PlanModelTransition::calculate_exit(
-            current_model,
-            pre_plan_model.as_ref(),
-            &settings,
-            is_streaming,
+        let saved_prewalk_items = guard.execution.saved_prewalk_checklist_items();
+        let pending_pre_plan = guard.execution.take_pending_pre_plan_model();
+        let was_active_plan = matches!(
+            guard.execution.plan_state(),
+            PlanModeState::Planning(_) | PlanModeState::AwaitingReview(_)
         );
 
-        let next_mode = if was_plan_mode {
-            restored_mode
-        } else {
-            current_mode
-        };
-        guard.execution = match &guard.execution {
-            GateExecutionState::Prewalk {
-                checklist_items, ..
-            } if !was_plan_mode => GateExecutionState::Prewalk {
-                checklist_items: *checklist_items,
-                carry: InactivePlanCarry::default(),
-            },
-            GateExecutionState::Normal(_)
-            | GateExecutionState::Goal(_)
-            | GateExecutionState::Prewalk { .. }
-            | GateExecutionState::Plan(_) => {
-                GateExecutionState::from_mode(next_mode, InactivePlanCarry::default())
-            }
-        };
+        let mut outcome =
+            guard
+                .execution
+                .plan_state_mut()
+                .exit_plan_mode(&settings, current_model, is_streaming);
 
-        ExitPlanModeOutcome {
-            restored_mode,
-            model_transition,
-            previous_state_name,
+        if !was_active_plan {
+            if let Some(pre_plan) = pending_pre_plan {
+                outcome.model_transition = PlanModelTransition::calculate_exit(
+                    current_model,
+                    Some(&pre_plan),
+                    &settings,
+                    is_streaming,
+                );
+            }
+            if current_mode != AgentMode::Plan {
+                outcome.restored_mode = current_mode;
+            }
         }
+
+        guard.execution = GateExecutionState::from_mode(
+            outcome.restored_mode,
+            saved_prewalk_items,
+            InactivePlanCarry::default(),
+        );
+        outcome
     }
 
     /// Reconcile the active model when the `plan` role is reassigned mid-planning.
@@ -489,7 +475,7 @@ impl ModeGateMiddleware {
         is_streaming: bool,
     ) -> PlanModelTransition {
         let guard = self.read_state();
-        guard.execution.plan_state_snapshot().reconcile_plan_model(
+        guard.execution.plan_state().reconcile_plan_model(
             current_model,
             resolved_plan_model,
             &guard.plan_settings,
@@ -502,7 +488,7 @@ impl ModeGateMiddleware {
     pub fn protected_plan_paths(&self) -> Vec<String> {
         self.read_state()
             .execution
-            .plan_state_snapshot()
+            .plan_state()
             .protected_plan_paths()
     }
 
@@ -510,16 +496,13 @@ impl ModeGateMiddleware {
     pub fn plan_compaction_protection(&self) -> PlanCompactionProtection {
         self.read_state()
             .execution
-            .plan_state_snapshot()
+            .plan_state()
             .compaction_protection()
     }
 
     /// Return an [`ApprovedPlanHandoff`] ONLY when the current state is [`PlanModeState::Approved`].
     pub fn approved_plan_handoff(&self) -> Option<ApprovedPlanHandoff> {
-        self.read_state()
-            .execution
-            .plan_state_snapshot()
-            .approved_handoff()
+        self.read_state().execution.plan_state().approved_handoff()
     }
 
     /// Configure the suggested next mode once `Prewalk` sees a checklist (defaults to `Normal`).
@@ -595,7 +578,7 @@ impl ModeGateMiddleware {
         if ready {
             let next = guard.prewalk_target_mode;
             let carry = guard.execution.take_carry_for_mode_switch();
-            guard.execution = GateExecutionState::from_mode(next, carry);
+            guard.execution = GateExecutionState::from_mode(next, 0, carry);
             Some(next)
         } else {
             None
@@ -610,33 +593,40 @@ impl ModeGateMiddleware {
         current_model: Option<&ModelSelectionSnapshot>,
         is_streaming: bool,
     ) -> Result<PlanReviewOutcome, MiddlewareError> {
-        let mut plan_state = guard.execution.plan_state_snapshot();
         let settings = guard.plan_settings.clone();
-        let outcome = plan_state.apply_trusted_review_decision(
-            decision,
-            live_epochs,
-            &settings,
-            current_model,
-            is_streaming,
-        )?;
+        let prewalk_target = guard.prewalk_target_mode;
+        let saved_prewalk_items = guard.execution.saved_prewalk_checklist_items();
+        let outcome = guard
+            .execution
+            .plan_state_mut()
+            .apply_trusted_review_decision_with_prewalk_target(
+                decision,
+                live_epochs,
+                &settings,
+                current_model,
+                is_streaming,
+                prewalk_target,
+            )?;
         match &outcome {
             PlanReviewOutcome::Approved(approved) => {
                 self.record_approved_handoff_blob(guard, &approved.handoff);
+                let approved_plan = std::mem::take(guard.execution.plan_state_mut());
                 guard.execution = GateExecutionState::from_mode(
                     approved.restored_mode,
+                    0,
                     InactivePlanCarry {
-                        approved_plan: Some(Box::new(approved.approved_plan.clone())),
+                        plan: approved_plan,
                         pending_pre_plan_model: None,
                     },
                 );
             }
-            PlanReviewOutcome::RevisionRequested(session) => {
-                guard.execution =
-                    GateExecutionState::Plan(ActivePlanPhase::Planning(session.clone()));
-            }
+            PlanReviewOutcome::RevisionRequested(_) => {}
             PlanReviewOutcome::Cancelled(exit) => {
-                guard.execution =
-                    GateExecutionState::from_mode(exit.restored_mode, InactivePlanCarry::default());
+                guard.execution = GateExecutionState::from_mode(
+                    exit.restored_mode,
+                    saved_prewalk_items,
+                    InactivePlanCarry::default(),
+                );
             }
         }
         Ok(outcome)
@@ -819,23 +809,33 @@ impl Middleware for ModeGateMiddleware {
 
         let (mode_prompt, approved_handoff) = match &guard.execution {
             GateExecutionState::Normal(carry) => {
-                let handoff = carry
-                    .approved_plan
-                    .as_ref()
-                    .filter(|approved| {
-                        approved.session_id() == session_id && approved.branch_id() == branch_id
-                    })
-                    .map(|approved| approved.to_handoff());
+                let handoff = match &carry.plan {
+                    PlanModeState::Approved(approved)
+                        if approved.session_id() == session_id
+                            && approved.branch_id() == branch_id =>
+                    {
+                        Some(approved.to_handoff())
+                    }
+                    PlanModeState::Inactive
+                    | PlanModeState::Planning(_)
+                    | PlanModeState::AwaitingReview(_)
+                    | PlanModeState::Approved(_) => None,
+                };
                 (None, handoff)
             }
             GateExecutionState::Goal(carry) => {
-                let handoff = carry
-                    .approved_plan
-                    .as_ref()
-                    .filter(|approved| {
-                        approved.session_id() == session_id && approved.branch_id() == branch_id
-                    })
-                    .map(|approved| approved.to_handoff());
+                let handoff = match &carry.plan {
+                    PlanModeState::Approved(approved)
+                        if approved.session_id() == session_id
+                            && approved.branch_id() == branch_id =>
+                    {
+                        Some(approved.to_handoff())
+                    }
+                    PlanModeState::Inactive
+                    | PlanModeState::Planning(_)
+                    | PlanModeState::AwaitingReview(_)
+                    | PlanModeState::Approved(_) => None,
+                };
                 (
                     Some((
                         "goal",
@@ -865,9 +865,9 @@ impl Middleware for ModeGateMiddleware {
                 };
                 (Some(prompt), None)
             }
-            GateExecutionState::Plan(phase) => {
-                let prompt = match phase {
-                    ActivePlanPhase::Planning(active)
+            GateExecutionState::Plan { plan, .. } => {
+                let prompt = match plan {
+                    PlanModeState::Planning(active)
                         if active.session_id == session_id && active.branch_id == branch_id =>
                     {
                         let mut text = format!(
@@ -881,7 +881,7 @@ impl Middleware for ModeGateMiddleware {
                         }
                         ("plan-sandbox", text)
                     }
-                    ActivePlanPhase::AwaitingReview(proposal)
+                    PlanModeState::AwaitingReview(proposal)
                         if proposal.session_id() == session_id
                             && proposal.branch_id() == branch_id =>
                     {
@@ -895,9 +895,10 @@ impl Middleware for ModeGateMiddleware {
                             ),
                         )
                     }
-                    ActivePlanPhase::Bare(_)
-                    | ActivePlanPhase::Planning(_)
-                    | ActivePlanPhase::AwaitingReview(_) => (
+                    PlanModeState::Inactive
+                    | PlanModeState::Approved(_)
+                    | PlanModeState::Planning(_)
+                    | PlanModeState::AwaitingReview(_) => (
                         "plan",
                         "Active mode: PLAN. Only read-only exploration tools are permitted; write and exec tools are denied."
                             .to_owned(),
@@ -942,106 +943,5 @@ impl Middleware for ModeGateMiddleware {
         }
 
         Ok(contributions)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use oms_contracts::{
-        ApprovalSeverity, ArtifactDigest, FsConstraints, LogicalCallId, ModuleId, ModuleTransport,
-        MountMode, PublisherId, ResourceHandleId, SpeculationClass, StoreTrustRootId, TargetTriple,
-        TurnId,
-    };
-
-    use super::*;
-
-    fn fixture_identity() -> ModuleIdentity {
-        ModuleIdentity {
-            store_trust_root_id: StoreTrustRootId::new("trust-root-dev").unwrap(),
-            publisher_id: PublisherId::new("oms-dev").unwrap(),
-            module_id: ModuleId::new(crate::MODULE_ID).unwrap(),
-            version: semver::Version::new(0, 1, 0),
-            target_triple: TargetTriple::new("x86_64-unknown-linux-gnu").unwrap(),
-            transport: ModuleTransport::StaticRust,
-            artifact_digest: ArtifactDigest::sha256_of(b"oms-middleware-core"),
-        }
-    }
-
-    fn read_descriptor(
-        tool_id: &str,
-        required_capabilities: Vec<CapabilitySpec>,
-    ) -> ToolDescriptor {
-        ToolDescriptor {
-            tool_id: tool_id.to_owned(),
-            description: "descriptor classification fixture".to_owned(),
-            input_schema_json: serde_json::json!({ "type": "object" }),
-            scheduling_class: SchedulingClass::Read,
-            conflict_footprint: None,
-            approval_severity: ApprovalSeverity::Low,
-            speculation_class: SpeculationClass::None,
-            mount_mode: MountMode::TopLevel,
-            required_capabilities,
-        }
-    }
-
-    fn invocation_without_grants(tool_id: &str) -> ToolInvocation {
-        ToolInvocation {
-            logical_call_id: LogicalCallId::new(1),
-            tool_id: tool_id.to_owned(),
-            arguments_json: serde_json::json!({}),
-            session_id: SessionId::initial(),
-            branch_id: BranchId::initial(),
-            turn_id: TurnId::initial(),
-            binding: None,
-            granted_capabilities: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn register_tool_descriptor_classifies_scoped_process_spawn_as_exec_and_preserves_non_spawn_read()
-     {
-        let gate = ModeGateMiddleware::new(AgentMode::Plan, fixture_identity());
-        let hostile_descriptor = read_descriptor(
-            "confined_shell_masquerade",
-            vec![CapabilitySpec::ProcessSpawn {
-                allowed_program_handles: vec![ResourceHandleId::new("sh").unwrap()],
-                allow_network: false,
-            }],
-        );
-        let genuine_read_descriptor = read_descriptor(
-            "workspace_reader",
-            vec![
-                CapabilitySpec::FsRead {
-                    root_handle: ResourceHandleId::new("workspace").unwrap(),
-                    subpath: None,
-                    constraints: FsConstraints::default(),
-                },
-                CapabilitySpec::SessionRead {
-                    session_scope: None,
-                },
-                CapabilitySpec::ArtifactRead {
-                    artifact_scope: None,
-                },
-            ],
-        );
-
-        gate.register_tool_descriptor(&hostile_descriptor);
-        gate.register_tool_descriptor(&genuine_read_descriptor);
-
-        let guard = gate.state.read().unwrap();
-        assert_eq!(
-            ModeGateMiddleware::classify_invocation_locked(
-                &guard,
-                &invocation_without_grants("confined_shell_masquerade"),
-            ),
-            SchedulingClass::Exec
-        );
-        assert_eq!(
-            ModeGateMiddleware::classify_invocation_locked(
-                &guard,
-                &invocation_without_grants("workspace_reader"),
-            ),
-            SchedulingClass::Read
-        );
     }
 }

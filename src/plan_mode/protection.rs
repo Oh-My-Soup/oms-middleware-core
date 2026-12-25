@@ -156,21 +156,21 @@ impl PlanCompactionProtection {
         false
     }
 
-    /// Scan `messages` and return single-entry [`SpanRange`] spans for **only the newest**
-    /// plan-file read so `ShakeCompaction` keeps the latest plan read intact without pinning
-    /// every older historical read in the transcript.
+    /// Scan `messages` and return single-entry [`SpanRange`] spans for **only the newest
+    /// successful** plan-file read so `ShakeCompaction` keeps the latest plan read intact without
+    /// pinning older reads or letting a failed/error read displace the previous good plan text.
     ///
     /// Matches both `ToolCall` arguments (`uri`, `path`, `file_path`, `plan_path` with optional
     /// `root_handle`) and `ToolResult` `details_json` (`uri`, `path`, `file_path`,
-    /// `resolved_path`), and propagates protection bidirectionally across paired `(ToolCall,
-    /// ToolResult)` entries sharing the newest read's [`LogicalCallId`] so `oms-tool-files`
-    /// `ToolResult` entries (which omit `root_handle` in `details_json`) are always preserved
-    /// alongside their call.
+    /// `resolved_path`), requires a `ToolOutcome::Completed { output }` with `!output.is_error`,
+    /// and propagates protection across paired `(ToolCall, ToolResult)` entries sharing that
+    /// read's [`LogicalCallId`].
     pub fn protected_spans_for_messages(&self, messages: &[CanonicalMessage]) -> Vec<SpanRange> {
         if self.protected_plan_paths.is_empty() {
             return Vec::new();
         }
-        let mut matched_call_ids: BTreeSet<LogicalCallId> = BTreeSet::new();
+        let mut candidate_call_ids: BTreeSet<LogicalCallId> = BTreeSet::new();
+        let mut succeeded_call_ids: BTreeSet<LogicalCallId> = BTreeSet::new();
 
         for msg in messages {
             for block in &msg.content {
@@ -189,30 +189,33 @@ impl PlanCompactionProtection {
                                 })
                         });
                         if matched {
-                            matched_call_ids.insert(spec.logical_call_id);
+                            candidate_call_ids.insert(spec.logical_call_id);
                         }
                     }
                     ContentBlock::ToolResult(result) => {
                         if let ToolOutcome::Completed { output } = &result.outcome {
-                            let root_handle = output
-                                .details_json
-                                .get("root_handle")
-                                .and_then(serde_json::Value::as_str);
-                            let matched = READ_RESULT_TARGET_KEYS.iter().any(|key| {
-                                output
+                            if !output.is_error {
+                                succeeded_call_ids.insert(result.logical_call_id);
+                                let root_handle = output
                                     .details_json
-                                    .get(*key)
-                                    .and_then(serde_json::Value::as_str)
-                                    .is_some_and(|candidate| {
-                                        self.matches_tool_read(
-                                            &result.tool_name,
-                                            root_handle,
-                                            candidate,
-                                        )
-                                    })
-                            });
-                            if matched {
-                                matched_call_ids.insert(result.logical_call_id);
+                                    .get("root_handle")
+                                    .and_then(serde_json::Value::as_str);
+                                let matched = READ_RESULT_TARGET_KEYS.iter().any(|key| {
+                                    output
+                                        .details_json
+                                        .get(*key)
+                                        .and_then(serde_json::Value::as_str)
+                                        .is_some_and(|candidate| {
+                                            self.matches_tool_read(
+                                                &result.tool_name,
+                                                root_handle,
+                                                candidate,
+                                            )
+                                        })
+                                });
+                                if matched {
+                                    candidate_call_ids.insert(result.logical_call_id);
+                                }
                             }
                         }
                     }
@@ -225,6 +228,10 @@ impl PlanCompactionProtection {
             }
         }
 
+        let matched_call_ids: BTreeSet<LogicalCallId> = candidate_call_ids
+            .intersection(&succeeded_call_ids)
+            .copied()
+            .collect();
         if matched_call_ids.is_empty() {
             return Vec::new();
         }

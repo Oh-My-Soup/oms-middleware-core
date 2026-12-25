@@ -25,7 +25,7 @@ use self::{
         verify_plan_file_not_symlink_under_dir,
     },
     hashline::extract_hashline_patch_targets,
-    write_policy::{is_destructive_tool_id, validate_write_arguments, verify_granted_capabilities},
+    write_policy::{validate_write_tool_and_arguments, verify_granted_capabilities},
 };
 use crate::{error::MiddlewareError, plan_mode::slug::PlanSlug};
 
@@ -266,6 +266,13 @@ impl PlanSandbox {
             &target_display,
             "session plan directory",
         )?;
+        if canonical_dir != self.session_plan_dir {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: target_display,
+                reason: "session plan directory canonical path drifted from confined sandbox root"
+                    .to_owned(),
+            });
+        }
 
         let Some(parent) = candidate.parent() else {
             return Err(MiddlewareError::PlanSandboxViolation {
@@ -301,15 +308,6 @@ impl PlanSandbox {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<PathBuf, MiddlewareError> {
-        if is_destructive_tool_id(&invocation.tool_id) {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: invocation.tool_id.clone(),
-                reason:
-                    "deleting, removing, renaming, or truncating files is forbidden in Plan Mode"
-                        .to_owned(),
-            });
-        }
-
         verify_granted_capabilities(
             &self.sandbox_root_handle,
             &self.relative_path,
@@ -324,7 +322,7 @@ impl PlanSandbox {
             });
         };
 
-        validate_write_arguments(args_obj)?;
+        validate_write_tool_and_arguments(&invocation.tool_id, args_obj)?;
 
         let arg_root_handle = match args_obj.get("root_handle") {
             Some(serde_json::Value::String(raw)) => {
@@ -408,13 +406,20 @@ impl PlanSandbox {
         let Some(confined_dir) = open_sandbox_dir(&self.session_plan_dir, raw_target, true)? else {
             return Ok(self.resolved_file_path.clone());
         };
+        let canonical_dir =
+            canonicalize_dir(&self.session_plan_dir, raw_target, "session plan directory")?;
+        if canonical_dir != self.session_plan_dir {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: raw_target.to_owned(),
+                reason: "session plan directory canonical path drifted from confined sandbox root"
+                    .to_owned(),
+            });
+        }
         verify_plan_file_not_symlink_under_dir(
             &confined_dir,
             self.relative_path.as_str(),
             raw_target,
         )?;
-        let canonical_dir =
-            canonicalize_dir(&self.session_plan_dir, raw_target, "session plan directory")?;
         Ok(canonical_dir.join(self.relative_path.as_str()))
     }
 }
