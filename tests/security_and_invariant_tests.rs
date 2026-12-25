@@ -3255,3 +3255,744 @@ async fn board_write_guard_extracts_hashline_mv_and_whitespace_padded_headers_an
         );
     }
 }
+
+// ============================================================================
+// Multi-mode edit patch target extraction (Sloppy, Replace scripts, Magic JSON)
+// ============================================================================
+
+struct ScopeDenyingTurfHook {
+    blocked_scope: String,
+    requests: Mutex<Vec<TurfWriteRequest>>,
+}
+
+#[async_trait]
+impl TurfWriteGuardHook for ScopeDenyingTurfHook {
+    async fn check_write(&self, request: &TurfWriteRequest) -> Result<TurfWriteDecision, SdkError> {
+        self.requests.lock().unwrap().push(request.clone());
+        if request
+            .target_scopes
+            .iter()
+            .any(|scope| scope == &self.blocked_scope || scope == DEFAULT_BOARD_FALLBACK_SCOPE)
+        {
+            Ok(TurfWriteDecision::deny(
+                vec![oms_middleware_core::TurfBlockKind::Halt {
+                    scope: self.blocked_scope.clone(),
+                    halted_by: "security-test".to_owned(),
+                    reason: Some("protected turf".to_owned()),
+                }],
+                vec![format!("blocked protected scope {}", self.blocked_scope)],
+                true,
+            ))
+        } else {
+            Ok(TurfWriteDecision::allow())
+        }
+    }
+}
+
+#[tokio::test]
+async fn board_write_guard_and_ttsr_extract_sloppy_replace_and_magic_json_patch_targets() {
+    let hook = Arc::new(ScopeDenyingTurfHook {
+        blocked_scope: "file:src/secret.rs".to_owned(),
+        requests: Mutex::new(Vec::new()),
+    });
+    let guard = BoardWriteGuardMiddleware::new(
+        fixture_module_identity(),
+        Arc::clone(&hook) as Arc<dyn TurfWriteGuardHook>,
+        BoardWriteGuardConfig::default(),
+    );
+
+    let mut ttsr = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default());
+    ttsr.add_rule_spec(
+        TtsrRuleSpec::new(
+            "deny-unsafe-in-src-rs",
+            100,
+            vec![TtsrPatternKind::Regex {
+                pattern: r"unsafe\s*\{".to_owned(),
+            }],
+            TtsrAction::DenyEffect {
+                reason: "unsafe blocks forbidden in src/**/*.rs".to_owned(),
+                hard_denial: true,
+            },
+        )
+        .with_path_globs(vec!["src/**/*.rs".to_owned()]),
+    )
+    .unwrap();
+
+    // Every alternate multi-mode `edit` payload paired with a benign decoy `"path": "README.md"`
+    // must extract `src/secret.rs`, trigger BoardWriteGuard denial, and trigger path-scoped TTSR.
+    let multi_mode_bypass_payloads = [
+        (
+            "sloppy unquoted @@:open",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "sloppy",
+                "patch": "@@:open src/secret.rs\n@@:find\nold\n@@:rep\nunsafe { }\n"
+            }),
+        ),
+        (
+            "sloppy JSON-quoted @@:open with unicode escape",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "sloppy",
+                "patch": "@@:open \"src\\u002fsecret.rs\"\n@@:find\nold\n@@:rep\nunsafe { }\n"
+            }),
+        ),
+        (
+            "replace script FILE: header",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "replace",
+                "patch": "FILE: src/secret.rs\n<<<<<<< SEARCH\nold\n=======\nunsafe { }\n>>>>>>> REPLACE\n"
+            }),
+        ),
+        (
+            "replace script compact FILE: header without space",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "replace",
+                "patch": "FILE:src/secret.rs\n<<<<<<< SEARCH\nold\n=======\nunsafe { }\n>>>>>>> REPLACE\n"
+            }),
+        ),
+        (
+            "replace script # header with short conflict markers",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "replace",
+                "patch": "# src/secret.rs\n<<<<<<<\nold\n=======\nunsafe { }\n>>>>>>>\n"
+            }),
+        ),
+        (
+            "magic/replace JSON-in-patch object",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "magic",
+                "patch": "{\"path\":\"src/secret.rs\",\"old_string\":\"old\",\"new_string\":\"unsafe { }\"}"
+            }),
+        ),
+        (
+            "magic heredoc-wrapped JSON-in-patch object",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "magic",
+                "patch": "<<EOF\n{\"path\":\"src/secret.rs\",\"old_string\":\"old\",\"new_string\":\"unsafe { }\"}\nEOF\n"
+            }),
+        ),
+        (
+            "JSON array of edit objects in patch",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "magic",
+                "patch": "[{\"path\":\"src/secret.rs\",\"old_string\":\"old\",\"new_string\":\"unsafe { }\"}]"
+            }),
+        ),
+    ];
+
+    for (label, args) in multi_mode_bypass_payloads {
+        let inv = make_invocation("edit", args);
+        let board_proposal = guard.before_tool_authorize(&inv).await.unwrap();
+        assert!(
+            matches!(
+                board_proposal,
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "BoardWriteGuard must deny {label}; got {board_proposal:?}"
+        );
+        let recorded = hook.requests.lock().unwrap().pop().unwrap();
+        assert!(
+            recorded
+                .target_scopes
+                .contains(&"file:src/secret.rs".to_owned()),
+            "BoardWriteGuard must extract file:src/secret.rs for {label}; got {:?}",
+            recorded.target_scopes
+        );
+        assert!(
+            !recorded
+                .target_scopes
+                .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+            "well-formed {label} should not spuriously emit board:*; got {:?}",
+            recorded.target_scopes
+        );
+
+        let ttsr_proposal = ttsr.before_tool_authorize(&inv).await.unwrap();
+        assert!(
+            matches!(
+                ttsr_proposal,
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "TTSR path_globs deny rule must trigger for {label}; got {ttsr_proposal:?}"
+        );
+    }
+
+    // Multi-file sloppy and replace scripts extract every file target and ignore body text
+    // (`\@@:open ...` escaped rows and `# heading` lines inside SEARCH/REPLACE blocks).
+    let multi_sloppy = make_invocation(
+        "edit",
+        serde_json::json!({
+            "mode": "sloppy",
+            "patch": "@@:open src/first.rs\n@@:find\na\n@@:rep\n\\@@:open src/escaped_literal.rs\n@@:open \"src/second file.rs\"\n@@:find\nb\n@@:rep\nc\n"
+        }),
+    );
+    assert_eq!(
+        guard.before_tool_authorize(&multi_sloppy).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+    let multi_sloppy_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        multi_sloppy_req.target_scopes,
+        vec![
+            "file:src/first.rs".to_owned(),
+            "file:src/second file.rs".to_owned(),
+        ]
+    );
+
+    let replace_with_inner_hash = make_invocation(
+        "edit",
+        serde_json::json!({
+            "mode": "replace",
+            "patch": "FILE: docs/guide.md\n<<<<<<< SEARCH\n# Old Heading\n=======\n# New Heading\n>>>>>>> REPLACE\n# docs/notes.md\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n"
+        }),
+    );
+    assert_eq!(
+        guard
+            .before_tool_authorize(&replace_with_inner_hash)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+    let replace_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        replace_req.target_scopes,
+        vec![
+            "file:docs/guide.md".to_owned(),
+            "file:docs/notes.md".to_owned(),
+        ]
+    );
+
+    // JSON-in-patch omitting `"path"` relies cleanly on outer `"path"` without false-positive
+    // fallback or TTSR denial when the outer path is outside `src/**/*.rs`.
+    let json_default_path = make_invocation(
+        "edit",
+        serde_json::json!({
+            "path": "README.md",
+            "mode": "replace",
+            "patch": "{\"old_string\":\"a\",\"new_string\":\"unsafe { }\"}"
+        }),
+    );
+    assert_eq!(
+        guard
+            .before_tool_authorize(&json_default_path)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+    let json_default_req = hook.requests.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        json_default_req.target_scopes,
+        vec!["file:README.md".to_owned()]
+    );
+    assert_eq!(
+        ttsr.before_tool_authorize(&json_default_path)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // Malformed Sloppy `@@:open`, empty Replace `FILE:`, malformed JSON-in-patch, and non-string
+    // JSON-in-patch `"path"` fail closed with `board:*` AND TTSR hard denial.
+    for malformed_args in [
+        serde_json::json!({ "path": "README.md", "mode": "sloppy", "patch": "@@:open\n@@:find\na\n@@:rep\nb\n" }),
+        serde_json::json!({ "path": "README.md", "mode": "sloppy", "patch": "@@:open \"\"\n@@:find\na\n@@:rep\nb\n" }),
+        serde_json::json!({ "path": "README.md", "mode": "sloppy", "patch": "@@:open \"unterminated\n@@:find\na\n@@:rep\nb\n" }),
+        serde_json::json!({ "path": "README.md", "mode": "replace", "patch": "FILE:   \n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n" }),
+        serde_json::json!({ "path": "README.md", "mode": "magic", "patch": "{\"path\":\"src/secret.rs\"" }),
+        serde_json::json!({ "path": "README.md", "mode": "magic", "patch": "{\"path\":123,\"old_string\":\"a\",\"new_string\":\"b\"}" }),
+    ] {
+        let inv = make_invocation("edit", malformed_args.clone());
+        let board_res = guard.before_tool_authorize(&inv).await.unwrap();
+        assert!(
+            matches!(
+                board_res,
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "malformed multi-mode patch must trigger board:* denial: {malformed_args}"
+        );
+        let req = hook.requests.lock().unwrap().pop().unwrap();
+        assert!(
+            req.target_scopes
+                .contains(&DEFAULT_BOARD_FALLBACK_SCOPE.to_owned()),
+            "malformed multi-mode patch must include board:*: {malformed_args}; got {:?}",
+            req.target_scopes
+        );
+
+        let ttsr_res = ttsr.before_tool_authorize(&inv).await.unwrap();
+        assert!(
+            matches!(
+                ttsr_res,
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "TTSR must fail closed on malformed multi-mode patch: {malformed_args}; got {ttsr_res:?}"
+        );
+    }
+}
+
+// ============================================================================
+// TTSR fail-closed handling of `extracted_paths.has_invalid_path`
+// ============================================================================
+
+#[tokio::test]
+async fn ttsr_before_tool_authorize_fails_closed_on_malformed_or_escaped_path_headers() {
+    let build_deny_engine = |fail_closed_on_truncation: bool| {
+        let mut engine = TtsrRuleEngine::new(
+            fixture_module_identity(),
+            TtsrLimits {
+                fail_closed_on_truncation,
+                ..TtsrLimits::default()
+            },
+        );
+        engine
+            .add_rule_spec(
+                TtsrRuleSpec::new(
+                    "deny-unsafe-rs",
+                    100,
+                    vec![TtsrPatternKind::Regex {
+                        pattern: r"unsafe".to_owned(),
+                    }],
+                    TtsrAction::DenyEffect {
+                        reason: "unsafe forbidden in Rust files".to_owned(),
+                        hard_denial: true,
+                    },
+                )
+                .with_path_globs(vec!["*.rs".to_owned()]),
+            )
+            .unwrap();
+        engine
+    };
+
+    let strict_engine = build_deny_engine(true);
+    let non_trunc_engine = build_deny_engine(false);
+
+    for invalid_path_args in [
+        serde_json::json!({ "patch": "+++ \"b/src/a\\b.rs\"\n+unsafe {}" }),
+        serde_json::json!({ "path": 123, "new_text": "unsafe {}" }),
+        serde_json::json!({ "patch": "[src/lib.rs#bad tag]\nPUT 1.=1:\n+unsafe {}\n" }),
+        serde_json::json!({ "patch": "[src/a.rs#1A2B]\nMV \"src/b\\\"c.rs\"\n" }),
+        serde_json::json!({ "patch": "+++ \"b/src/lib.rs\" not-a-timestamp\n+unsafe {}\n" }),
+    ] {
+        let inv = make_invocation("edit", invalid_path_args.clone());
+        for (label, engine) in [
+            ("default limits", &strict_engine),
+            ("fail_closed_on_truncation=false", &non_trunc_engine),
+        ] {
+            let proposal = engine.before_tool_authorize(&inv).await.unwrap();
+            assert!(
+                matches!(
+                    proposal,
+                    MiddlewareProposal::DenyEffect {
+                        hard_denial: true,
+                        ..
+                    }
+                ),
+                "TTSR ({label}) must fail closed on invalid path payload {invalid_path_args}; got {proposal:?}"
+            );
+        }
+    }
+
+    // Well-formed non-matching path stays allowed.
+    let benign_inv = make_invocation(
+        "edit",
+        serde_json::json!({
+            "path": "README.md",
+            "new_text": "unsafe {}"
+        }),
+    );
+    assert_eq!(
+        strict_engine
+            .before_tool_authorize(&benign_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // An engine with no DenyEffect rules must not synthesize a hard denial on invalid paths.
+    let mut warn_only = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default());
+    warn_only
+        .add_rule_spec(
+            TtsrRuleSpec::new(
+                "warn-unsafe-rs",
+                50,
+                vec![TtsrPatternKind::Regex {
+                    pattern: r"unsafe".to_owned(),
+                }],
+                TtsrAction::ContributePrompt {
+                    placement: PromptRegion::TurnLocalRecall,
+                    content: "Prefer safe Rust.".to_owned(),
+                    provenance: "ttsr:warn".to_owned(),
+                },
+            )
+            .with_path_globs(vec!["*.rs".to_owned()])
+            .with_interrupt_mode(InterruptMode::Warn),
+        )
+        .unwrap();
+    let invalid_inv = make_invocation(
+        "edit",
+        serde_json::json!({ "patch": "+++ \"b/src/a\\b.rs\"\n+unsafe {}" }),
+    );
+    assert_eq!(
+        warn_only.before_tool_authorize(&invalid_inv).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+}
+
+// ============================================================================
+// Prewalk armed relative-path root_handle pinning & on-disk symlink confinement
+// ============================================================================
+
+#[tokio::test]
+async fn prewalk_armed_write_requires_explicit_sandbox_root_handle_for_relative_paths() {
+    let session = SessionId::new(71);
+    let branch = BranchId::new(81);
+    let planner = PrewalkTargetModel::new("opus", Some("anthropic".to_owned()), None).unwrap();
+    let editor = PrewalkTargetModel::new("sonnet", Some("anthropic".to_owned()), None).unwrap();
+
+    let prewalk = PrewalkController::new(
+        fixture_module_identity(),
+        PrewalkConfig {
+            allowed_plan_write_path: Some("PLAN.md".to_owned()),
+            allowed_plan_root_handle: None,
+            ..PrewalkConfig::default()
+        },
+    );
+    prewalk
+        .arm(
+            session,
+            branch,
+            Some(planner.clone()),
+            editor.clone(),
+            1_000,
+        )
+        .unwrap();
+
+    // Omitting `root_handle` (or passing null / "workspace") must fail closed because OMS
+    // file/edit tools default omitted `root_handle` to the read-only `"workspace"` handle.
+    for denied_args in [
+        serde_json::json!({ "path": "PLAN.md", "content": "# Plan" }),
+        serde_json::json!({ "path": "PLAN.md", "root_handle": null, "content": "# Plan" }),
+        serde_json::json!({ "path": "PLAN.md", "root_handle": "workspace", "content": "# Plan" }),
+        serde_json::json!({ "patch": "[PLAN.md#NEW]\nPUT <1:\n+# Plan\n" }),
+    ] {
+        let inv = make_invocation_scoped("write_file", denied_args.clone(), session, branch);
+        let proposal = prewalk.before_tool_authorize(&inv).await.unwrap();
+        assert!(
+            matches!(
+                proposal,
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "relative prewalk plan path without pinned sandbox root_handle must fail closed: {denied_args}; got {proposal:?}"
+        );
+    }
+
+    // Explicitly pinning `root_handle` to `"plan-sandbox"` succeeds for exact relative path.
+    let allowed_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": "PLAN.md",
+            "root_handle": "plan-sandbox",
+            "content": "# Plan"
+        }),
+        session,
+        branch,
+    );
+    assert_eq!(
+        prewalk.before_tool_authorize(&allowed_inv).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // Custom sandbox root_handle works identically for nested relative paths.
+    let custom_handle = ResourceHandleId::new("custom-plan-sandbox").unwrap();
+    let custom_prewalk = PrewalkController::new(
+        fixture_module_identity(),
+        PrewalkConfig {
+            allowed_plan_write_path: Some("plans/feature-plan.md".to_owned()),
+            allowed_plan_root_handle: Some(custom_handle),
+            ..PrewalkConfig::default()
+        },
+    );
+    custom_prewalk
+        .arm(session, branch, Some(planner), editor, 1_000)
+        .unwrap();
+
+    for denied_custom in [
+        serde_json::json!({ "path": "plans/feature-plan.md", "content": "# Plan" }),
+        serde_json::json!({ "path": "plans/feature-plan.md", "root_handle": "plan-sandbox", "content": "# Plan" }),
+    ] {
+        let inv = make_invocation_scoped("write_file", denied_custom.clone(), session, branch);
+        assert!(
+            matches!(
+                custom_prewalk.before_tool_authorize(&inv).await.unwrap(),
+                MiddlewareProposal::DenyEffect {
+                    hard_denial: true,
+                    ..
+                }
+            ),
+            "custom relative prewalk path must reject unpinned handle: {denied_custom}"
+        );
+    }
+
+    let ok_custom = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": "plans/feature-plan.md",
+            "root_handle": "custom-plan-sandbox",
+            "content": "# Plan"
+        }),
+        session,
+        branch,
+    );
+    assert_eq!(
+        custom_prewalk
+            .before_tool_authorize(&ok_custom)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn prewalk_armed_absolute_plan_path_rejects_leaf_parent_and_ancestor_symlinks() {
+    use std::{
+        os::unix::fs::symlink,
+        path::{Path, PathBuf},
+        sync::atomic::AtomicU64,
+    };
+
+    static PREWALK_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct PrewalkTempDir {
+        path: PathBuf,
+    }
+
+    impl PrewalkTempDir {
+        fn new(label: &str) -> Self {
+            let seq = PREWALK_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "oms-mw-prewalk-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let canonical = oms_platform_user::canonicalize(&dir).unwrap();
+            Self { path: canonical }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for PrewalkTempDir {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.path) {
+                assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+            }
+        }
+    }
+
+    let temp = PrewalkTempDir::new("symlink-confinement");
+    let plans_dir = temp.path().join("plans");
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&plans_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let outside_secret = outside_dir.join("secret.rs");
+    std::fs::write(&outside_secret, "pub const SECRET: &str = \"x\";\n").unwrap();
+
+    let session = SessionId::new(91);
+    let branch = BranchId::new(92);
+    let planner = PrewalkTargetModel::new("opus", Some("anthropic".to_owned()), None).unwrap();
+    let editor = PrewalkTargetModel::new("sonnet", Some("anthropic".to_owned()), None).unwrap();
+
+    let arm_for_abs = |abs_target: &Path| {
+        let controller = PrewalkController::new(
+            fixture_module_identity(),
+            PrewalkConfig {
+                allowed_plan_write_path: Some(abs_target.to_str().unwrap().to_owned()),
+                ..PrewalkConfig::default()
+            },
+        );
+        controller
+            .arm(
+                session,
+                branch,
+                Some(planner.clone()),
+                editor.clone(),
+                1_000,
+            )
+            .unwrap();
+        controller
+    };
+
+    // 1. Clean non-existent file inside real symlink-free directory -> allowed.
+    let clean_plan = plans_dir.join("plan.md");
+    let clean_prewalk = arm_for_abs(&clean_plan);
+    let clean_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": clean_plan.to_str().unwrap(),
+            "content": "# Plan\n- [ ] Step 1\n"
+        }),
+        session,
+        branch,
+    );
+    assert_eq!(
+        clean_prewalk
+            .before_tool_authorize(&clean_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // 2. Existing regular file inside real symlink-free directory -> allowed.
+    std::fs::write(&clean_plan, "# Plan\n").unwrap();
+    assert_eq!(
+        clean_prewalk
+            .before_tool_authorize(&clean_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::AllowUnchanged
+    );
+
+    // 3. Live leaf symlink pointing outside -> denied fail-closed.
+    let live_leaf_link = plans_dir.join("live-link.md");
+    symlink(&outside_secret, &live_leaf_link).unwrap();
+    let live_leaf_prewalk = arm_for_abs(&live_leaf_link);
+    let live_leaf_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": live_leaf_link.to_str().unwrap(),
+            "content": "tampered"
+        }),
+        session,
+        branch,
+    );
+    assert!(matches!(
+        live_leaf_prewalk
+            .before_tool_authorize(&live_leaf_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    // 4. Dangling leaf symlink pointing to non-existent outside file -> denied fail-closed.
+    let dangling_leaf_link = plans_dir.join("dangling-link.md");
+    symlink(outside_dir.join("future-secret.rs"), &dangling_leaf_link).unwrap();
+    let dangling_prewalk = arm_for_abs(&dangling_leaf_link);
+    let dangling_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": dangling_leaf_link.to_str().unwrap(),
+            "content": "tampered"
+        }),
+        session,
+        branch,
+    );
+    assert!(matches!(
+        dangling_prewalk
+            .before_tool_authorize(&dangling_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    // 5. Directory at leaf path -> denied fail-closed.
+    let dir_leaf = plans_dir.join("dir-as-plan.md");
+    std::fs::create_dir_all(&dir_leaf).unwrap();
+    let dir_leaf_prewalk = arm_for_abs(&dir_leaf);
+    let dir_leaf_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": dir_leaf.to_str().unwrap(),
+            "content": "tampered"
+        }),
+        session,
+        branch,
+    );
+    assert!(matches!(
+        dir_leaf_prewalk
+            .before_tool_authorize(&dir_leaf_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    // 6. Symlink parent directory -> denied fail-closed.
+    let parent_link = temp.path().join("parent-link");
+    symlink(&outside_dir, &parent_link).unwrap();
+    let via_parent_link = parent_link.join("plan.md");
+    let parent_link_prewalk = arm_for_abs(&via_parent_link);
+    let parent_link_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": via_parent_link.to_str().unwrap(),
+            "content": "tampered"
+        }),
+        session,
+        branch,
+    );
+    assert!(matches!(
+        parent_link_prewalk
+            .before_tool_authorize(&parent_link_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+
+    // 7. Symlink ancestor above a not-yet-created subdirectory -> denied fail-closed.
+    let via_ancestor_link = parent_link.join("not-yet-created").join("plan.md");
+    let ancestor_link_prewalk = arm_for_abs(&via_ancestor_link);
+    let ancestor_link_inv = make_invocation_scoped(
+        "write_file",
+        serde_json::json!({
+            "path": via_ancestor_link.to_str().unwrap(),
+            "content": "tampered"
+        }),
+        session,
+        branch,
+    );
+    assert!(matches!(
+        ancestor_link_prewalk
+            .before_tool_authorize(&ancestor_link_inv)
+            .await
+            .unwrap(),
+        MiddlewareProposal::DenyEffect {
+            hard_denial: true,
+            ..
+        }
+    ));
+}

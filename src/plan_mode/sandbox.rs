@@ -7,7 +7,7 @@
 //! ancestor/leaf symlinks, renames, deletes, multi-target arguments, and workspace paths all fail
 //! closed.
 
-mod disk;
+pub(crate) mod disk;
 pub(crate) mod write_policy;
 
 use std::{

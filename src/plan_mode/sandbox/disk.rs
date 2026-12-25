@@ -133,7 +133,7 @@ pub(super) fn ensure_distinct_from_workspace(
 /// - Every non-`NotFound` error (`SymlinkBlocked`, `PermissionDenied`, `NotADirectory`,
 ///   `PathEscape`, `Io` including `ELOOP`, etc.) fails closed with
 ///   [`MiddlewareError::PlanSandboxViolation`], preserving the underlying error message (`CS-33`).
-pub(super) fn open_dir_rejecting_ancestor_symlinks(
+pub(crate) fn open_dir_rejecting_ancestor_symlinks(
     dir: &Path,
     target_display: &str,
     allow_missing: bool,
@@ -197,7 +197,7 @@ pub(super) fn open_dir_rejecting_ancestor_symlinks(
 /// Permits either a missing file (`NotFound`, ready to be created) or an existing regular file.
 /// Rejects live symlinks, dangling symlinks, directories, special files, and ALL non-`NotFound`
 /// errors fail-closed (`CS-33`, `CS-34`).
-pub(super) fn verify_plan_file_not_symlink_under_dir(
+pub(crate) fn verify_plan_file_not_symlink_under_dir(
     confined_dir: &ConfinedRoot,
     relative_name: &str,
     target_display: &str,

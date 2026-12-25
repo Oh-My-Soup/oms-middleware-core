@@ -789,8 +789,16 @@ impl Middleware for TtsrRuleEngine {
             return Ok(deny.clone());
         }
 
-        // Security precedence 2: fail closed when tool arguments exceed byte, leaf, or
-        // structural/AST scan limits while deny rules are active, preventing padding evasion.
+        // Security precedence 2: fail closed when tool arguments contain malformed or unparseable
+        // file paths while deny rules are active (preventing `path_globs` / language-scoped deny
+        // bypasses), or when payloads exceed byte, leaf, or structural/AST scan limits.
+        if extracted_paths.has_invalid_path && self.has_deny_rules() {
+            return Ok(MiddlewareProposal::DenyEffect {
+                reason: "TTSR tool argument payload contained malformed or unparseable file path(s) while deny rules are active (fail-closed)".to_owned(),
+                hard_denial: true,
+            });
+        }
+
         if self.limits.fail_closed_on_truncation
             && (deny_matcher_truncated || (input_truncated && self.has_deny_rules()))
         {

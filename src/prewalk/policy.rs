@@ -1,7 +1,10 @@
 //! Fail-closed armed plan-write confinement and R16 trusted handoff approval verification
 //! for [`crate::PrewalkController`] (`R13`, `R16`, `CS-34`, `CS-85`).
 
-use std::path::Path;
+use std::{
+    ffi::OsStr,
+    path::{Component, Path},
+};
 
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
@@ -13,6 +16,9 @@ use crate::{
     error::MiddlewareError,
     plan_mode::{
         DEFAULT_PLAN_SANDBOX_ROOT_HANDLE, LOCAL_PLAN_SCHEME, PlanApprovalEpochs,
+        plan_sandbox_disk::{
+            open_dir_rejecting_ancestor_symlinks, verify_plan_file_not_symlink_under_dir,
+        },
         plan_write_policy::{
             PATH_ARG_KEYS, extract_hashline_patch_targets, is_destructive_tool_id,
             validate_write_arguments,
@@ -230,9 +236,25 @@ fn validate_allowed_plan_path(allowed: &str) -> Result<RelativeResourcePath, Mid
 
     let candidate = Path::new(allowed);
     if candidate.is_absolute() {
+        if !cfg!(windows) && allowed.contains('\\') {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: allowed.to_owned(),
+                reason: "backslashes are forbidden in POSIX Prewalk plan paths".to_owned(),
+            });
+        }
+        if candidate
+            .components()
+            .any(|comp| matches!(comp, Component::ParentDir | Component::CurDir))
+        {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: allowed.to_owned(),
+                reason: "configured absolute allowed_plan_write_path must not contain traversal segments"
+                    .to_owned(),
+            });
+        }
         let file_name = candidate
             .file_name()
-            .and_then(std::ffi::OsStr::to_str)
+            .and_then(OsStr::to_str)
             .ok_or_else(|| MiddlewareError::PlanSandboxViolation {
                 target: allowed.to_owned(),
                 reason: "configured absolute allowed_plan_write_path must end in a valid filename"
@@ -339,6 +361,37 @@ fn verify_target_matches_allowed(
         });
     }
 
+    let allowed_path = Path::new(allowed);
+    if allowed_path.is_absolute() {
+        if !cfg!(windows) && raw_target.contains('\\') {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: raw_target.to_owned(),
+                reason: "backslashes are forbidden in POSIX Prewalk plan paths".to_owned(),
+            });
+        }
+        if raw_target != allowed {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: raw_target.to_owned(),
+                reason: format!(
+                    "only the exact active Prewalk plan file `{allowed}` is writable during Armed phase"
+                ),
+            });
+        }
+        return verify_absolute_plan_path_on_disk(allowed_path, raw_target);
+    }
+
+    // Relative `allowed_plan_write_path` MUST explicitly pin `args.root_handle` to the confined
+    // sandbox root handle: omitting `root_handle` defaults OMS file/edit tools to `"workspace"`,
+    // which must remain strictly read-only throughout Prewalk planning.
+    if arg_root_handle != Some(sandbox_root_handle) {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: raw_target.to_owned(),
+            reason: format!(
+                "relative Prewalk plan path `{allowed}` requires explicit root_handle `{sandbox_root_handle}` (omitted root_handle defaults to read-only `workspace`)"
+            ),
+        });
+    }
+
     if raw_target == allowed {
         Ok(())
     } else {
@@ -349,6 +402,30 @@ fn verify_target_matches_allowed(
             ),
         })
     }
+}
+
+/// Perform fail-closed on-disk ancestor and leaf symlink confinement checks for a configured
+/// absolute `allowed_plan_write_path`, matching [`crate::PlanSandbox::resolve_writable_target`].
+fn verify_absolute_plan_path_on_disk(
+    allowed_path: &Path,
+    raw_target: &str,
+) -> Result<(), MiddlewareError> {
+    let Some(parent) = allowed_path.parent() else {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: raw_target.to_owned(),
+            reason: "configured absolute Prewalk plan path has no parent directory".to_owned(),
+        });
+    };
+    let Some(file_name) = allowed_path.file_name().and_then(OsStr::to_str) else {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: raw_target.to_owned(),
+            reason: "configured absolute Prewalk plan path has no valid UTF-8 filename".to_owned(),
+        });
+    };
+    if let Some(confined_parent) = open_dir_rejecting_ancestor_symlinks(parent, raw_target, true)? {
+        verify_plan_file_not_symlink_under_dir(&confined_parent, file_name, raw_target)?;
+    }
+    Ok(())
 }
 
 fn has_dot_or_parent_segment(raw: &str) -> bool {

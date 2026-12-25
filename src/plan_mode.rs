@@ -26,7 +26,7 @@ use oms_contracts::{
 use serde::{Deserialize, Serialize};
 
 use self::handoff::ApprovedPlanHandoffParts;
-pub(crate) use self::sandbox::write_policy as plan_write_policy;
+pub(crate) use self::sandbox::{disk as plan_sandbox_disk, write_policy as plan_write_policy};
 pub use self::{
     autosave::{
         DEFAULT_PLAN_AUTOSAVE_DIR, MAX_AUTOSAVE_CANDIDATES, PlanAutosavePayload,
