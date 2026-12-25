@@ -720,7 +720,10 @@ fn build_hook_structured_artifact(
         "retained_entry_ids".to_owned(),
         serde_json::json!(input.retained_entry_ids),
     );
-    if !input.protected_plan_paths.is_empty() {
+    // An existing artifact can still have these from a plan or focus that has ended.
+    if input.protected_plan_paths.is_empty() {
+        map.remove("protected_plan_paths");
+    } else {
         map.insert(
             "protected_plan_paths".to_owned(),
             serde_json::json!(input.protected_plan_paths),
@@ -728,6 +731,8 @@ fn build_hook_structured_artifact(
     }
     if let Some(focus) = &input.focus {
         map.insert("focus".to_owned(), serde_json::Value::String(focus.clone()));
+    } else {
+        map.remove("focus");
     }
     serde_json::Value::Object(map)
 }

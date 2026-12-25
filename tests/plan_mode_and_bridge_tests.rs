@@ -278,7 +278,7 @@ fn propose_same_plan(
     session: u64,
     branch: u64,
     call: u64,
-    lease: u64,
+    epochs: PlanApprovalEpochs,
 ) -> PlanProposal {
     gate.enter_plan_mode(EnterPlanModeRequest {
         session_id: SessionId::new(session),
@@ -299,11 +299,7 @@ fn propose_same_plan(
         supplied_title: None,
         content: "# Auth\n\nSame text.".to_owned(),
         submitted_at_unix_ms: 1_700_000_001_000,
-        epochs: PlanApprovalEpochs::new(
-            LeaseEpoch::new(lease),
-            PolicyEpoch::new(1),
-            CapabilityEpoch::new(1),
-        ),
+        epochs,
     })
     .unwrap()
 }
@@ -802,12 +798,22 @@ async fn late_denial_is_not_applied_to_a_later_proposal_with_the_same_text() {
     )
     .unwrap();
 
+    let first = sample_epochs();
+    let next_lease = PlanApprovalEpochs {
+        lease_epoch: LeaseEpoch::new(2),
+        ..first
+    };
     // The first proposal is session 1, branch 1, call 1, lease 1.
-    let later_proposals = [(2, 1, 1, 1), (1, 2, 1, 1), (1, 1, 2, 1), (1, 1, 1, 2)];
-    for (session, branch, call, lease) in later_proposals {
+    let later_proposals = [
+        (2, 1, 1, first),
+        (1, 2, 1, first),
+        (1, 1, 2, first),
+        (1, 1, 1, next_lease),
+    ];
+    for (session, branch, call, epochs) in later_proposals {
         for hard_denial in [false, true] {
             let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
-            propose_same_plan(&gate, &sandbox, 1, 1, 1, 1);
+            propose_same_plan(&gate, &sandbox, 1, 1, 1, first);
 
             let later = OnceLock::new();
             let channel = LateDenialChannel {
@@ -815,7 +821,7 @@ async fn late_denial_is_not_applied_to_a_later_proposal_with_the_same_text() {
                     gate.exit_plan_mode(None, false);
                     later
                         .set(propose_same_plan(
-                            &gate, &sandbox, session, branch, call, lease,
+                            &gate, &sandbox, session, branch, call, epochs,
                         ))
                         .unwrap();
                 }),
@@ -823,7 +829,7 @@ async fn late_denial_is_not_applied_to_a_later_proposal_with_the_same_text() {
             };
             let result = gate
                 .review_plan_via_trusted_channel(&channel, || PlanReviewLiveContext {
-                    epochs: sample_epochs(),
+                    epochs: first,
                     current_model: None,
                     is_streaming: false,
                 })
@@ -831,7 +837,7 @@ async fn late_denial_is_not_applied_to_a_later_proposal_with_the_same_text() {
 
             assert!(
                 matches!(result, Err(MiddlewareError::PlanApprovalRejected { .. })),
-                "session {session}, branch {branch}, call {call}, lease {lease}: {result:?}"
+                "session {session}, branch {branch}, call {call}, {epochs:?}: {result:?}"
             );
             let pending = later.get().unwrap().clone();
             assert_eq!(
@@ -857,12 +863,33 @@ fn approval_id_differs_between_submissions_of_the_same_text() {
     )
     .unwrap();
 
-    let submissions = [(1, 1, 1), (2, 1, 1), (1, 2, 1), (1, 1, 2)];
+    let first = sample_epochs();
+    let next_lease = PlanApprovalEpochs {
+        lease_epoch: LeaseEpoch::new(2),
+        ..first
+    };
+    let next_policy = PlanApprovalEpochs {
+        policy_epoch: PolicyEpoch::new(2),
+        ..first
+    };
+    let next_capability = PlanApprovalEpochs {
+        capability_epoch: CapabilityEpoch::new(2),
+        ..first
+    };
+    let submissions = [
+        (1, 1, 1, first),
+        (2, 1, 1, first),
+        (1, 2, 1, first),
+        (1, 1, 2, first),
+        (1, 1, 1, next_lease),
+        (1, 1, 1, next_policy),
+        (1, 1, 1, next_capability),
+    ];
     let approval_ids: BTreeSet<String> = submissions
         .into_iter()
-        .map(|(session, branch, call)| {
+        .map(|(session, branch, call, epochs)| {
             let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
-            propose_same_plan(&gate, &sandbox, session, branch, call, 1)
+            propose_same_plan(&gate, &sandbox, session, branch, call, epochs)
                 .approval_request()
                 .approval_id
         })
@@ -3305,6 +3332,24 @@ fn handoff_bridge_supports_typed_modes_preserves_non_object_artifacts_and_reserv
         assert_eq!(completed["session_id"], 11);
     }
 
+    // An ended plan and a dropped focus do not stay behind in the artifact.
+    let mut stale_artifact = already_enriched.structured_artifact.clone().unwrap();
+    stale_artifact["focus"] = serde_json::json!("old focus");
+    let after_plan = HandoffHookInput {
+        structured_artifact: Some(stale_artifact),
+        protected_plan_paths: Vec::new(),
+        ..already_enriched.clone()
+    };
+    let HandoffHookOutcome::ReplaceSummary {
+        structured_artifact: Some(cleaned),
+        ..
+    } = handoff.evaluate_hook(&after_plan)
+    else {
+        panic!("stale fields must be removed");
+    };
+    assert_eq!(cleaned.get("protected_plan_paths"), None);
+    assert_eq!(cleaned.get("focus"), None);
+
     // emit_epoch_boundary_for_hook builds a CompactionEpochBoundary directly from hook input.
     let hook_boundary = handoff
         .emit_epoch_boundary_for_hook(&already_enriched, 3, 9, &config)
@@ -4671,6 +4716,33 @@ fn set_mode_reentry_preserves_original_pre_plan_model_and_post_approval_exit_doe
     };
     assert_eq!(previous_model, Some(sonnet.clone()));
     gate.exit_plan_mode(None, false);
+
+    // A restore left over from `set_mode` is due even if the mode stays the same, but only once.
+    for mode in [AgentMode::Normal, AgentMode::Goal, AgentMode::Prewalk] {
+        gate.enter_plan_mode(EnterPlanModeRequest {
+            session_id,
+            branch_id,
+            sandbox: sandbox.clone(),
+            entered_at_unix_ms: 1_700_000_001_300,
+            current_model: Some(sonnet.clone()),
+            resolved_plan_model: None,
+            is_streaming: false,
+        })
+        .unwrap();
+        gate.set_mode(mode);
+        assert_eq!(
+            gate.set_mode_with_transition(mode, Some(&opus), false),
+            PlanModelTransition::RestorePreviousModel {
+                model: sonnet.clone(),
+                deferred: false,
+            }
+        );
+        assert_eq!(gate.mode(), mode);
+        assert_eq!(
+            gate.set_mode_with_transition(mode, Some(&opus), false),
+            PlanModelTransition::None
+        );
+    }
 
     // 2. After `approve_plan` already restored `sonnet`, switching to Goal + `gpt5` and calling
     //    `exit_plan_mode` to clear the approved plan returns `PlanModelTransition::None` and

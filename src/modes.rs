@@ -199,13 +199,8 @@ impl ModeGateMiddleware {
         is_streaming: bool,
     ) -> PlanModelTransition {
         let mut guard = self.write_state();
-        if guard.execution.mode() == new_mode {
-            if let GateExecutionState::Prewalk {
-                checklist_items, ..
-            } = &mut guard.execution
-            {
-                *checklist_items = 0;
-            }
+        // Plan Mode goes on, so nothing is restored yet.
+        if guard.execution.mode() == AgentMode::Plan && new_mode == AgentMode::Plan {
             return PlanModelTransition::None;
         }
         let settings = guard.plan_settings.clone();
@@ -213,6 +208,7 @@ impl ModeGateMiddleware {
         let transition = if new_mode == AgentMode::Plan {
             PlanModelTransition::None
         } else {
+            // The mode can stay the same here: `set_mode` may have left a restore behind.
             let pre_plan = carry.pending_pre_plan_model.take();
             PlanModelTransition::calculate_exit(
                 current_model,

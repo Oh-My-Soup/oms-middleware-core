@@ -514,13 +514,16 @@ impl PlanModeState {
             .get(..12)
             .unwrap_or(content_digest.as_hex());
         // Frontends match an answer to its dialog by this ID alone, so it has to differ between
-        // submissions of the same text.
+        // submissions of the same text, also if only an epoch changed.
         let proposal_id = format!(
-            "plan-proposal-{}-s{}-b{}-c{}-r{revision}-{digest_prefix}",
+            "plan-proposal-{}-s{}-b{}-c{}-e{}.{}.{}-r{revision}-{digest_prefix}",
             active.sandbox.slug().as_str(),
             active.session_id.as_u64(),
             active.branch_id.as_u64(),
-            request.logical_call_id.as_u64()
+            request.logical_call_id.as_u64(),
+            request.epochs.lease_epoch.as_u64(),
+            request.epochs.policy_epoch.as_u64(),
+            request.epochs.capability_epoch.as_u64()
         );
 
         let expected_binding = AuthorizationBinding {
