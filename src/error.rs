@@ -51,4 +51,21 @@ pub enum MiddlewareError {
     /// Target path escaped or did not match the exact active session plan file sandbox.
     #[error("plan sandbox violation for `{target}`: {reason}")]
     PlanSandboxViolation { target: String, reason: String },
+
+    /// Attempted an illegal middleware lifecycle transition (Goal, Prewalk, or Loop).
+    #[error("invalid {component} transition from `{from}` via `{action}`: {reason}")]
+    InvalidLifecycleTransition {
+        component: &'static str,
+        from: String,
+        action: String,
+        reason: String,
+    },
+
+    /// A pluggable TTSR rule judge failed to evaluate completed output.
+    #[error("TTSR judge failed for rule `{rule_id}`: {reason}")]
+    JudgeEvaluationFailed { rule_id: String, reason: String },
+
+    /// Failed to parse or validate `/loop` command arguments.
+    #[error("invalid loop command: {0}")]
+    InvalidLoopCommand(String),
 }

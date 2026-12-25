@@ -15,7 +15,9 @@
 
 mod bridge;
 mod cost;
+mod delta;
 mod exchanges;
+mod modes;
 mod projection;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,8 +37,13 @@ pub(crate) use self::exchanges::collect_atomic_groups;
 pub use self::{
     bridge::ShakeCompactionResult,
     cost::{
-        estimate_block_tokens, estimate_message_cost, estimate_message_tokens,
-        estimate_transcript_tokens,
+        estimate_block_tokens, estimate_message_bytes, estimate_message_cost,
+        estimate_message_tokens, estimate_transcript_bytes, estimate_transcript_tokens,
+    },
+    delta::{
+        DEFAULT_SHAKE_PROTECT_RECENT_ENTRIES, IMAGE_REMOVED_NOTICE, SUPERSEDED_READ_NOTICE,
+        ShakeDelta, ShakeEdit, ShakeMode, ShakeModeOutcome, ShakeModeRequest,
+        THINKING_REMOVED_NOTICE, USELESS_RESULT_NOTICE,
     },
 };
 use self::{

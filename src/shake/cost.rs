@@ -40,14 +40,27 @@ pub fn estimate_block_tokens(block: &ContentBlock) -> u64 {
     estimate_block_bytes(block).div_ceil(4)
 }
 
-/// Deterministic integer token cost estimator for a [`CanonicalMessage`] (zero floats):
-/// `ceil(bytes / 4) + 8`.
-pub fn estimate_message_cost(msg: &CanonicalMessage) -> u64 {
+/// Deterministic integer byte-size estimator for a [`CanonicalMessage`] (zero floats).
+pub fn estimate_message_bytes(msg: &CanonicalMessage) -> u64 {
     let mut bytes: u64 = 0;
     for block in &msg.content {
         bytes = bytes.saturating_add(estimate_block_bytes(block));
     }
-    bytes.div_ceil(4).saturating_add(8)
+    bytes
+}
+
+/// Deterministic integer byte-size sum across an entire transcript slice (zero floats).
+pub fn estimate_transcript_bytes(messages: &[CanonicalMessage]) -> u64 {
+    messages
+        .iter()
+        .map(estimate_message_bytes)
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Deterministic integer token cost estimator for a [`CanonicalMessage`] (zero floats):
+/// `ceil(bytes / 4) + 8`.
+pub fn estimate_message_cost(msg: &CanonicalMessage) -> u64 {
+    estimate_message_bytes(msg).div_ceil(4).saturating_add(8)
 }
 
 /// Alias for [`estimate_message_cost`], estimating tokens for a [`CanonicalMessage`].
