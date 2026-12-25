@@ -1,4 +1,4 @@
-//! Mode-aware compaction bridge helpers for [`ShakeCompaction`].
+//! Compaction bridge helpers for [`ShakeCompaction`].
 //!
 //! Enables `oms-next` to wire [`ShakeCompaction`] directly into `CompactionMode::Shake`,
 //! [`PlanCompactionProtection`], and `oms-runtime::HandoffCompactionHook` with zero boilerplate.
@@ -19,8 +19,6 @@ use crate::{
 /// Result of running [`ShakeCompaction::compact_if_needed`] over an active transcript slice.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShakeCompactionResult {
-    /// Compaction mode applied (always [`CompactionMode::Shake`]).
-    pub mode: CompactionMode,
     /// Immutable overlay describing every per-entry transformation.
     pub overlay: CompactionOverlay,
     /// Newly projected transcript slice (input messages were never mutated).
@@ -42,7 +40,7 @@ impl ShakeCompaction {
     }
 
     /// Plan an immutable [`CompactionOverlay`] while automatically augmenting
-    /// `req.constraints.protected_spans` with any active plan reads from `plan_protection`.
+    /// `req.constraints.protected_spans` with the newest plan read from `plan_protection`.
     pub fn plan_with_plan_protection(
         &self,
         messages: &[CanonicalMessage],
@@ -54,43 +52,17 @@ impl ShakeCompaction {
         self.plan(messages, &augmented)
     }
 
-    /// Mode-checked planner for [`CompactionMode::Shake`], optionally applying
-    /// [`PlanCompactionProtection`] to `req.constraints`.
-    pub fn plan_for_mode(
-        &self,
-        mode: CompactionMode,
-        messages: &[CanonicalMessage],
-        req: &ShakeRequest,
-        plan_protection: Option<&PlanCompactionProtection>,
-    ) -> Result<CompactionOverlay, MiddlewareError> {
-        if !Self::supports_mode(mode) {
-            return Err(MiddlewareError::InvalidConstraint(format!(
-                "ShakeCompaction only supports CompactionMode::Shake, got `{mode}`"
-            )));
-        }
-        match plan_protection {
-            Some(protection) => self.plan_with_plan_protection(messages, req, protection),
-            None => self.plan(messages, req),
-        }
-    }
-
-    /// High-level compaction bridge helper: checks [`Self::should_compact`] against
-    /// `req.context_limit` and, when triggered, plans and applies an immutable
-    /// [`CompactionOverlay`] with optional [`PlanCompactionProtection`].
+    /// Check [`Self::should_compact`] against `req.context_limit` and, when triggered, plan and
+    /// apply an immutable [`CompactionOverlay`] with optional [`PlanCompactionProtection`]
+    /// (protecting only the newest plan read).
     ///
     /// Returns `Ok(None)` when the transcript is already at or below `req.context_limit`.
     pub fn compact_if_needed(
         &self,
-        mode: CompactionMode,
         messages: &[CanonicalMessage],
         req: &ShakeRequest,
         plan_protection: Option<&PlanCompactionProtection>,
     ) -> Result<Option<ShakeCompactionResult>, MiddlewareError> {
-        if !Self::supports_mode(mode) {
-            return Err(MiddlewareError::InvalidConstraint(format!(
-                "ShakeCompaction::compact_if_needed requires CompactionMode::Shake, got `{mode}`"
-            )));
-        }
         if req.source_revision != req.current_revision {
             return Err(MiddlewareError::StaleSourceRevision {
                 expected: req.source_revision,
@@ -130,7 +102,10 @@ impl ShakeCompaction {
             return Ok(None);
         }
 
-        let overlay = self.plan_for_mode(mode, messages, req, plan_protection)?;
+        let overlay = match plan_protection {
+            Some(protection) => self.plan_with_plan_protection(messages, req, protection)?,
+            None => self.plan(messages, req)?,
+        };
         let projected_messages = overlay.apply(messages);
         let actual_after_tokens = estimate_transcript_tokens(&projected_messages);
         let after_tokens = overlay.retained_cost.max(actual_after_tokens);
@@ -146,7 +121,6 @@ impl ShakeCompaction {
             projected_messages.iter().map(|msg| msg.entry_id).collect();
 
         Ok(Some(ShakeCompactionResult {
-            mode,
             overlay,
             projected_messages,
             before_tokens,
@@ -187,7 +161,7 @@ impl ShakeCompaction {
         );
         let artifact = serde_json::json!({
             "kind": "shake_overlay_v1",
-            "mode": result.mode.as_str(),
+            "mode": CompactionMode::Shake.as_str(),
             "overlay_digest": result.overlay.overlay_digest.as_hex(),
             "stages_executed": stages,
             "before_tokens": result.before_tokens,
@@ -200,7 +174,7 @@ impl ShakeCompaction {
         HandoffHookInput {
             session_id,
             branch_id,
-            mode: result.mode,
+            mode: CompactionMode::Shake,
             focus,
             summary_text,
             structured_artifact: Some(artifact),

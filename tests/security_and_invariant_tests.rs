@@ -768,9 +768,9 @@ async fn prewalk_enforces_sandbox_write_policy_offline_provider_completeness_and
 
     // Hashline multi-file smuggling inside `patch` is denied!
     let smuggled_patch = make_invocation_scoped(
-        "edit_file",
+        "edit",
         serde_json::json!({
-            "patch": "[local://feature-plan.md#a1]\nPUT:\n+# Plan\n[src/lib.rs#b2]\nPUT:\n+// pwned\n"
+            "patch": "[local://feature-plan.md#NEW]\nPUT <1:\n+# Plan\n[src/lib.rs#NEW]\nPUT <1:\n+// pwned\n"
         }),
         session,
         branch,
@@ -788,9 +788,9 @@ async fn prewalk_enforces_sandbox_write_policy_offline_provider_completeness_and
 
     // Clean single-target Hashline patch targeting ONLY `local://feature-plan.md` is allowed!
     let clean_patch = make_invocation_scoped(
-        "edit_file",
+        "edit",
         serde_json::json!({
-            "patch": "[local://feature-plan.md#a1]\nPUT:\n+# Plan\n+- [ ] step 1\n"
+            "patch": "[local://feature-plan.md#NEW]\nPUT <1:\n+# Plan\n+- [ ] step 1\n"
         }),
         session,
         branch,
@@ -2585,7 +2585,11 @@ async fn prewalk_pins_sandbox_root_handle_hard_denies_plan_ready_and_disarms_on_
         prewalk.approve_handoff(
             &artifact.content_digest,
             &soft_denied,
-            PlanApprovalEpochs::default(),
+            PlanApprovalEpochs::new(
+                LeaseEpoch::initial(),
+                PolicyEpoch::initial(),
+                CapabilityEpoch::initial(),
+            ),
             2_100
         ),
         Err(MiddlewareError::PlanApprovalRejected { .. })
@@ -2602,7 +2606,11 @@ async fn prewalk_pins_sandbox_root_handle_hard_denies_plan_ready_and_disarms_on_
         prewalk.approve_handoff(
             &wrong_digest,
             &hard_denied,
-            PlanApprovalEpochs::default(),
+            PlanApprovalEpochs::new(
+                LeaseEpoch::initial(),
+                PolicyEpoch::initial(),
+                CapabilityEpoch::initial(),
+            ),
             2_200
         ),
         Err(MiddlewareError::PlanApprovalRejected { .. })
@@ -2613,7 +2621,11 @@ async fn prewalk_pins_sandbox_root_handle_hard_denies_plan_ready_and_disarms_on_
         prewalk.approve_handoff(
             &artifact.content_digest,
             &hard_denied,
-            PlanApprovalEpochs::default(),
+            PlanApprovalEpochs::new(
+                LeaseEpoch::initial(),
+                PolicyEpoch::initial(),
+                CapabilityEpoch::initial(),
+            ),
             2_300
         ),
         Err(MiddlewareError::PlanApprovalRejected { .. })

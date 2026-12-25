@@ -1,13 +1,13 @@
-//! Session-local writable plan sandbox path resolution and exact-file write confinement
-//! (`local://<slug>-plan.md`).
+//! Session-local writable plan sandbox path resolution and exact-file write confinement.
 //!
 //! Guarantees that while in Plan Mode (`PlanModeState::Planning`), the workspace root remains
 //! strictly read-only while permitting non-destructive writes **only** to the exact active
-//! session plan file inside `session_plan_dir`. Sibling files, subdirectories, traversal paths,
-//! ancestor/leaf symlinks, renames, deletes, multi-target arguments, and workspace paths all fail
-//! closed.
+//! session plan filename `<slug>-plan.md` paired with the sandbox `root_handle`. Internal
+//! `local://` URIs, absolute paths, sibling files, subdirectories, traversal paths, leaf
+//! symlinks, renames, deletes, multi-target arguments, and workspace paths all fail closed.
 
 pub(crate) mod disk;
+pub(crate) mod hashline;
 pub(crate) mod write_policy;
 
 use std::{
@@ -16,23 +16,18 @@ use std::{
 };
 
 use oms_contracts::{RelativeResourcePath, ResourceHandleId, ToolInvocation};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use self::{
     disk::{
         canonicalize_dir, ensure_distinct_from_workspace, has_dot_or_parent_segment,
-        open_dir_rejecting_ancestor_symlinks, validate_session_plan_dir, validate_workspace_root,
+        open_sandbox_dir, validate_session_plan_dir, validate_workspace_root,
         verify_plan_file_not_symlink_under_dir,
     },
-    write_policy::{
-        PATH_ARG_KEYS, extract_hashline_patch_targets, is_destructive_tool_id,
-        validate_write_arguments, verify_granted_capabilities,
-    },
+    hashline::extract_hashline_patch_targets,
+    write_policy::{validate_write_tool_and_arguments, verify_granted_capabilities},
 };
-use crate::{
-    error::MiddlewareError,
-    plan_mode::slug::{LOCAL_PLAN_SCHEME, PlanSlug},
-};
+use crate::{error::MiddlewareError, plan_mode::slug::PlanSlug};
 
 /// Default opaque resource handle scoping writes to the session-local plan sandbox directory.
 ///
@@ -40,11 +35,12 @@ use crate::{
 /// session plan sandbox.
 pub const DEFAULT_PLAN_SANDBOX_ROOT_HANDLE: &str = "plan-sandbox";
 
-/// Confined session-local plan file location (`local://<slug>-plan.md`).
+/// Confined session-local plan file location (`<slug>-plan.md` under `sandbox_root_handle`).
 ///
-/// Workspace root stays strictly read-only in [`crate::ModeGateMiddleware`] while allowing
-/// non-destructive writes **only** to this exact active session plan file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Always constructed with an explicit `workspace_root` check ensuring `session_plan_dir` is
+/// strictly disjoint from the read-only workspace (`CS-34`). Deserialization is intentionally
+/// omitted so unvalidated sandbox combinations cannot be constructed via serde.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlanSandbox {
     slug: PlanSlug,
     local_url: String,
@@ -55,49 +51,16 @@ pub struct PlanSandbox {
 }
 
 impl PlanSandbox {
-    /// Construct a confined [`PlanSandbox`] for `local://<slug>-plan.md` inside `session_plan_dir`.
+    /// Construct a confined [`PlanSandbox`] for `<slug>-plan.md` inside `session_plan_dir`,
+    /// enforcing that `session_plan_dir` is strictly disjoint from `workspace_root` (neither
+    /// equal to, enclosing, nor located inside `workspace_root`, including through symlinks or
+    /// cross-platform path aliases).
     ///
-    /// Fails closed if `session_plan_dir` is empty or contains NUL bytes / `.` / `..` segments,
-    /// or if `sandbox_root_handle` is `"workspace"` (which must remain read-only in Plan Mode).
+    /// Canonicalizes host-provided parent directories once at construction time so symlinked
+    /// system parents (such as `/home -> /var/home` or `/var -> /private/var`) and execute-only
+    /// parent directories work cleanly while rejecting symlinks at `session_plan_dir` itself or
+    /// at the active plan file.
     pub fn new(
-        session_plan_dir: impl Into<PathBuf>,
-        slug: PlanSlug,
-        sandbox_root_handle: ResourceHandleId,
-    ) -> Result<Self, MiddlewareError> {
-        let dir = session_plan_dir.into();
-        validate_sandbox_root_handle(&sandbox_root_handle)?;
-        validate_session_plan_dir(&dir)?;
-
-        let file_name = slug.plan_file_name();
-        let relative_path = RelativeResourcePath::parse(&file_name)
-            .map_err(|err| MiddlewareError::InvalidConstraint(err.to_string()))?;
-        let local_url = slug.local_url();
-        let resolved_file_path = dir.join(relative_path.as_str());
-
-        Ok(Self {
-            slug,
-            local_url,
-            relative_path,
-            sandbox_root_handle,
-            session_plan_dir: dir,
-            resolved_file_path,
-        })
-    }
-
-    /// Construct a [`PlanSandbox`] using [`DEFAULT_PLAN_SANDBOX_ROOT_HANDLE`].
-    pub fn with_default_handle(
-        session_plan_dir: impl Into<PathBuf>,
-        slug: PlanSlug,
-    ) -> Result<Self, MiddlewareError> {
-        let handle = ResourceHandleId::new(DEFAULT_PLAN_SANDBOX_ROOT_HANDLE)
-            .map_err(|err| MiddlewareError::InvalidConstraint(err.to_string()))?;
-        Self::new(session_plan_dir, slug, handle)
-    }
-
-    /// Construct a [`PlanSandbox`] while additionally enforcing that `session_plan_dir` is
-    /// strictly disjoint from `workspace_root` (neither equal to, enclosing, nor located inside
-    /// `workspace_root`, including through symlinks or cross-platform path aliases).
-    pub fn new_confined_against_workspace(
         session_plan_dir: impl Into<PathBuf>,
         workspace_root: &Path,
         slug: PlanSlug,
@@ -107,8 +70,33 @@ impl PlanSandbox {
         validate_sandbox_root_handle(&sandbox_root_handle)?;
         validate_session_plan_dir(&dir)?;
         validate_workspace_root(workspace_root)?;
-        ensure_distinct_from_workspace(&dir, workspace_root)?;
-        Self::new(dir, slug, sandbox_root_handle)
+        let canonical_dir = ensure_distinct_from_workspace(&dir, workspace_root)?;
+
+        let file_name = slug.plan_file_name();
+        let relative_path = RelativeResourcePath::parse(&file_name)
+            .map_err(|err| MiddlewareError::InvalidConstraint(err.to_string()))?;
+        let local_url = slug.local_url();
+        let resolved_file_path = canonical_dir.join(relative_path.as_str());
+
+        Ok(Self {
+            slug,
+            local_url,
+            relative_path,
+            sandbox_root_handle,
+            session_plan_dir: canonical_dir,
+            resolved_file_path,
+        })
+    }
+
+    /// Construct a workspace-confined [`PlanSandbox`] using [`DEFAULT_PLAN_SANDBOX_ROOT_HANDLE`].
+    pub fn with_default_handle(
+        session_plan_dir: impl Into<PathBuf>,
+        workspace_root: &Path,
+        slug: PlanSlug,
+    ) -> Result<Self, MiddlewareError> {
+        let handle = ResourceHandleId::new(DEFAULT_PLAN_SANDBOX_ROOT_HANDLE)
+            .map_err(|err| MiddlewareError::InvalidConstraint(err.to_string()))?;
+        Self::new(session_plan_dir, workspace_root, slug, handle)
     }
 
     /// Validated [`PlanSlug`] identifying this plan artifact.
@@ -116,7 +104,7 @@ impl PlanSandbox {
         &self.slug
     }
 
-    /// Canonical `local://<slug>-plan.md` URL for prompts and tool arguments.
+    /// Canonical `local://<slug>-plan.md` reference URL for read-path matching and metadata.
     pub fn local_url(&self) -> &str {
         &self.local_url
     }
@@ -136,7 +124,7 @@ impl PlanSandbox {
         &self.sandbox_root_handle
     }
 
-    /// Confined session plan directory path.
+    /// Canonical confined session plan directory path.
     pub fn session_plan_dir(&self) -> &Path {
         &self.session_plan_dir
     }
@@ -146,23 +134,13 @@ impl PlanSandbox {
         &self.resolved_file_path
     }
 
-    /// Resolve and verify that `raw_target` (with optional `root_handle`) points **strictly**
-    /// to this exact active session plan file.
+    /// Verify that `raw_target` paired with `root_handle` strictly addresses ONLY
+    /// `<slug>-plan.md` under `self.sandbox_root_handle`.
     ///
-    /// Accepted forms:
-    /// 1. `local://<slug>-plan.md` (with `root_handle` absent or equal to `sandbox_root_handle`).
-    /// 2. `<slug>-plan.md` paired explicitly with `root_handle == Some(sandbox_root_handle)`.
-    /// 3. Exact absolute path matching [`Self::resolved_file_path`] with zero `.`/`..` components
-    ///    and no symlink (at leaf, parent, or any intermediate ancestor) on disk.
-    ///
-    /// Returns the canonical path (free of Windows `\\?\` verbatim prefixes via
-    /// [`oms_platform_user::canonicalize`]) when `session_plan_dir` exists on disk, or
-    /// [`Self::resolved_file_path`] when `session_plan_dir` has not yet been created.
-    ///
-    /// Everything else (sibling files, subdirectories, traversal `..`, bare relative paths
-    /// without `sandbox_root_handle`, `"workspace"` handle, other URL schemes, `local://PLAN.md`,
-    /// NUL/control bytes, symlinks at any component, or non-`NotFound` I/O errors) fails closed
-    /// with [`MiddlewareError::PlanSandboxViolation`].
+    /// Both `write_file` and `edit` require a relative filename paired with the sandbox
+    /// `root_handle` and refuse internal `local://` URIs and absolute filesystem paths.
+    /// Everything other than exact `<slug>-plan.md` + `Some(self.sandbox_root_handle)` fails
+    /// closed with [`MiddlewareError::PlanSandboxViolation`].
     pub fn resolve_writable_target(
         &self,
         raw_target: &str,
@@ -189,151 +167,71 @@ impl PlanSandbox {
                 reason: "target path must not contain NUL or control characters".to_owned(),
             });
         }
-        if let Some(handle) = root_handle {
-            if handle != &self.sandbox_root_handle {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: raw_target.to_owned(),
-                    reason: format!(
-                        "root_handle `{handle}` is read-only in Plan Mode (only `{}` is writable for `{}`)",
-                        self.sandbox_root_handle, self.local_url
-                    ),
-                });
-            }
+        let Some(handle) = root_handle else {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: raw_target.to_owned(),
+                reason: format!(
+                    "missing `root_handle`: Plan Mode writes require `root_handle: \"{}\"` and path `{}`",
+                    self.sandbox_root_handle, self.relative_path
+                ),
+            });
+        };
+        if handle != &self.sandbox_root_handle {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: raw_target.to_owned(),
+                reason: format!(
+                    "root_handle `{handle}` is read-only in Plan Mode (only `{}` is writable for `{}`)",
+                    self.sandbox_root_handle, self.relative_path
+                ),
+            });
         }
-
-        if let Some(local_rest) = raw_target.strip_prefix(LOCAL_PLAN_SCHEME) {
-            if local_rest.contains('/')
-                || local_rest.contains('\\')
-                || local_rest.contains("..")
-                || local_rest.contains(':')
-            {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: raw_target.to_owned(),
-                    reason: "local:// write target must be a single filename without traversal or selectors".to_owned(),
-                });
-            }
-            if local_rest != self.relative_path.as_str() {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: raw_target.to_owned(),
-                    reason: format!(
-                        "only the exact active plan file `{}` is writable in Plan Mode",
-                        self.local_url
-                    ),
-                });
-            }
-            return self.resolve_checked_sandbox_target(raw_target);
-        }
-
         if raw_target.contains("://") || raw_target.starts_with("local:/") {
             return Err(MiddlewareError::PlanSandboxViolation {
                 target: raw_target.to_owned(),
                 reason: format!(
-                    "unsupported or non-canonical URL target; use exact `{}`",
-                    self.local_url
+                    "URI targets are rejected for writes; use `{}` with `root_handle` `{}`",
+                    self.relative_path, self.sandbox_root_handle
                 ),
             });
         }
-
-        if root_handle == Some(&self.sandbox_root_handle) {
-            let parsed = RelativeResourcePath::parse(raw_target).map_err(|err| {
-                MiddlewareError::PlanSandboxViolation {
-                    target: raw_target.to_owned(),
-                    reason: err.to_string(),
-                }
-            })?;
-            if parsed != self.relative_path {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: raw_target.to_owned(),
-                    reason: format!(
-                        "only exact sandbox file `{}` is writable in Plan Mode",
-                        self.relative_path
-                    ),
-                });
-            }
-            return self.resolve_checked_sandbox_target(raw_target);
-        }
-
-        if !cfg!(windows) && raw_target.contains('\\') {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: raw_target.to_owned(),
-                reason: "backslashes are forbidden in POSIX plan write paths".to_owned(),
-            });
-        }
-        if raw_target.ends_with('/') || raw_target.ends_with('\\') {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: raw_target.to_owned(),
-                reason: "target path must reference a regular file, not a directory".to_owned(),
-            });
-        }
-
-        let candidate = Path::new(raw_target);
-        if !candidate.is_absolute() {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: raw_target.to_owned(),
-                reason: format!(
-                    "relative path targets the read-only workspace; write to `{}` instead",
-                    self.local_url
-                ),
-            });
-        }
-        if has_dot_or_parent_segment(raw_target)
-            || candidate
-                .components()
-                .any(|comp| matches!(comp, Component::ParentDir | Component::CurDir))
+        if Path::new(raw_target).is_absolute()
+            || raw_target.starts_with('/')
+            || raw_target.starts_with('\\')
         {
             return Err(MiddlewareError::PlanSandboxViolation {
                 target: raw_target.to_owned(),
-                reason: "traversal segments (`.` or `..`) are forbidden in Plan Mode".to_owned(),
-            });
-        }
-        if candidate.file_name() != Some(OsStr::new(self.relative_path.as_str())) {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: raw_target.to_owned(),
                 reason: format!(
-                    "path does not match exact active session plan file `{}`",
-                    self.resolved_file_path.display()
+                    "absolute paths are rejected for writes; use `{}` with `root_handle` `{}`",
+                    self.relative_path, self.sandbox_root_handle
                 ),
             });
         }
 
-        let Some(candidate_parent) = candidate.parent() else {
-            return Err(MiddlewareError::PlanSandboxViolation {
+        let parsed = RelativeResourcePath::parse(raw_target).map_err(|err| {
+            MiddlewareError::PlanSandboxViolation {
                 target: raw_target.to_owned(),
-                reason: "candidate path has no parent directory".to_owned(),
-            });
-        };
-
-        // Check `session_plan_dir` and all of its ancestors fail-closed.
-        let existing_sandbox_dir =
-            open_dir_rejecting_ancestor_symlinks(&self.session_plan_dir, raw_target, true)?;
-        if existing_sandbox_dir.is_some() {
-            return self.verify_on_disk_confinement(candidate);
-        }
-
-        // `session_plan_dir` does not exist yet on disk; still verify all existing ancestors of
-        // `candidate_parent` are symlink-free and require exact lexical equality.
-        let _existing_candidate_parent =
-            open_dir_rejecting_ancestor_symlinks(candidate_parent, raw_target, true)?;
-        if candidate != self.resolved_file_path {
+                reason: err.to_string(),
+            }
+        })?;
+        if parsed != self.relative_path {
             return Err(MiddlewareError::PlanSandboxViolation {
                 target: raw_target.to_owned(),
                 reason: format!(
-                    "path does not match exact active session plan file `{}`",
-                    self.resolved_file_path.display()
+                    "only exact sandbox file `{}` is writable in Plan Mode",
+                    self.relative_path
                 ),
             });
         }
-        Ok(self.resolved_file_path.clone())
+
+        self.resolve_checked_sandbox_target(raw_target)
     }
 
     /// Perform strict on-disk confinement verification when `session_plan_dir` exists on disk.
     ///
-    /// Opens `session_plan_dir` and every ancestor component of both `session_plan_dir` and
-    /// `candidate.parent()` via [`oms_platform_fs_safe::ConfinedRoot`], canonicalizes with
-    /// [`oms_platform_user::canonicalize`] (stripping Windows `\\?\` verbatim prefixes per
-    /// `CS-48`), rejects any symlink (including dangling symlinks) or non-regular file at
-    /// `candidate`, and confirms `candidate` resolves strictly to
-    /// `<canonical_session_plan_dir>/<slug>-plan.md`.
+    /// Opens `session_plan_dir` via [`oms_platform_fs_safe::ConfinedRoot`], confirms `candidate`
+    /// has zero `.`/`..` segments and resides directly inside the canonical `session_plan_dir`
+    /// with exact filename `<slug>-plan.md`, and rejects any live or dangling symlink or
+    /// non-regular file at `candidate`.
     pub fn verify_on_disk_confinement(&self, candidate: &Path) -> Result<PathBuf, MiddlewareError> {
         let target_display = candidate.display().to_string();
         if candidate.to_str().is_some_and(has_dot_or_parent_segment)
@@ -356,8 +254,7 @@ impl PlanSandbox {
             });
         }
 
-        let Some(confined_dir) =
-            open_dir_rejecting_ancestor_symlinks(&self.session_plan_dir, &target_display, false)?
+        let Some(confined_dir) = open_sandbox_dir(&self.session_plan_dir, &target_display, false)?
         else {
             return Err(MiddlewareError::PlanSandboxViolation {
                 target: target_display,
@@ -369,6 +266,13 @@ impl PlanSandbox {
             &target_display,
             "session plan directory",
         )?;
+        if canonical_dir != self.session_plan_dir {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: target_display,
+                reason: "session plan directory canonical path drifted from confined sandbox root"
+                    .to_owned(),
+            });
+        }
 
         let Some(parent) = candidate.parent() else {
             return Err(MiddlewareError::PlanSandboxViolation {
@@ -376,13 +280,12 @@ impl PlanSandbox {
                 reason: "candidate path has no parent directory".to_owned(),
             });
         };
-        let _confined_parent =
-            open_dir_rejecting_ancestor_symlinks(parent, &target_display, false)?;
-        let canonical_parent = canonicalize_dir(parent, &target_display, "candidate parent")?;
-        if canonical_parent != canonical_dir {
+        if parent != canonical_dir {
             return Err(MiddlewareError::PlanSandboxViolation {
                 target: target_display,
-                reason: "candidate parent escapes the confined session plan directory".to_owned(),
+                reason:
+                    "candidate parent escapes or does not match canonical session plan directory"
+                        .to_owned(),
             });
         }
 
@@ -396,7 +299,8 @@ impl PlanSandbox {
     }
 
     /// Evaluate whether a `SchedulingClass::Write` [`ToolInvocation`] strictly targets ONLY this
-    /// exact active session plan file with non-destructive semantics and confined capabilities.
+    /// exact active session plan file (`<slug>-plan.md` with `root_handle == sandbox_root_handle`)
+    /// with non-destructive semantics and confined capabilities.
     ///
     /// Returns the canonical resolved [`PathBuf`] for the active plan file (never leaking
     /// Windows `\\?\` prefixes).
@@ -404,15 +308,6 @@ impl PlanSandbox {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<PathBuf, MiddlewareError> {
-        if is_destructive_tool_id(&invocation.tool_id) {
-            return Err(MiddlewareError::PlanSandboxViolation {
-                target: invocation.tool_id.clone(),
-                reason:
-                    "deleting, removing, renaming, or truncating files is forbidden in Plan Mode"
-                        .to_owned(),
-            });
-        }
-
         verify_granted_capabilities(
             &self.sandbox_root_handle,
             &self.relative_path,
@@ -427,7 +322,7 @@ impl PlanSandbox {
             });
         };
 
-        validate_write_arguments(args_obj)?;
+        validate_write_tool_and_arguments(&invocation.tool_id, args_obj)?;
 
         let arg_root_handle = match args_obj.get("root_handle") {
             Some(serde_json::Value::String(raw)) => {
@@ -446,10 +341,24 @@ impl PlanSandbox {
                         ),
                     });
                 }
-                Some(parsed)
+                parsed
             }
-            Some(serde_json::Value::Null) | None => None,
-            Some(_) => {
+            None => {
+                return Err(MiddlewareError::PlanSandboxViolation {
+                    target: "root_handle".to_owned(),
+                    reason: format!(
+                        "missing `root_handle`: Plan Mode writes require `root_handle: \"{}\"` and path `{}`",
+                        self.sandbox_root_handle, self.relative_path
+                    ),
+                });
+            }
+            Some(
+                serde_json::Value::Null
+                | serde_json::Value::Bool(_)
+                | serde_json::Value::Number(_)
+                | serde_json::Value::Array(_)
+                | serde_json::Value::Object(_),
+            ) => {
                 return Err(MiddlewareError::PlanSandboxViolation {
                     target: "root_handle".to_owned(),
                     reason: "argument `root_handle` must be a string".to_owned(),
@@ -459,17 +368,15 @@ impl PlanSandbox {
 
         let mut resolved_any: Option<PathBuf> = None;
 
-        for path_key in PATH_ARG_KEYS {
-            if let Some(raw_val) = args_obj.get(*path_key) {
-                let Some(raw_path) = raw_val.as_str() else {
-                    return Err(MiddlewareError::PlanSandboxViolation {
-                        target: (*path_key).to_owned(),
-                        reason: format!("argument `{path_key}` must be a string"),
-                    });
-                };
-                let resolved = self.resolve_writable_target(raw_path, arg_root_handle.as_ref())?;
-                resolved_any = Some(resolved);
-            }
+        if let Some(raw_val) = args_obj.get("path") {
+            let Some(raw_path) = raw_val.as_str() else {
+                return Err(MiddlewareError::PlanSandboxViolation {
+                    target: "path".to_owned(),
+                    reason: "argument `path` must be a string".to_owned(),
+                });
+            };
+            let resolved = self.resolve_writable_target(raw_path, Some(&arg_root_handle))?;
+            resolved_any = Some(resolved);
         }
 
         if let Some(patch_val) = args_obj.get("patch") {
@@ -481,19 +388,7 @@ impl PlanSandbox {
             };
             let patch_targets = extract_hashline_patch_targets(patch_text)?;
             for target in patch_targets {
-                let resolved = self.resolve_writable_target(&target, arg_root_handle.as_ref())?;
-                if !target.starts_with(LOCAL_PLAN_SCHEME)
-                    && arg_root_handle.as_ref() != Some(&self.sandbox_root_handle)
-                    && resolved.to_str() != Some(target.as_str())
-                {
-                    return Err(MiddlewareError::PlanSandboxViolation {
-                        target,
-                        reason: format!(
-                            "absolute path in patch header must match canonical plan path `{}`",
-                            resolved.display()
-                        ),
-                    });
-                }
+                let resolved = self.resolve_writable_target(&target, Some(&arg_root_handle))?;
                 resolved_any = Some(resolved);
             }
         }
@@ -501,63 +396,30 @@ impl PlanSandbox {
         resolved_any.ok_or_else(|| MiddlewareError::PlanSandboxViolation {
             target: invocation.tool_id.clone(),
             reason: format!(
-                "write tool `{}` did not declare a confined target matching `{}`",
-                invocation.tool_id, self.local_url
+                "write tool `{}` did not declare a confined target matching `{}` with `root_handle` `{}`",
+                invocation.tool_id, self.relative_path, self.sandbox_root_handle
             ),
         })
     }
 
-    /// Rewrite any non-canonical absolute path argument in `invocation.arguments_json` to
-    /// `canonical_target`, returning `Ok(Some(rewritten_json))` when a rewrite is needed or
-    /// `Ok(None)` when all arguments are already canonical/virtual.
-    pub(crate) fn canonicalize_write_arguments(
-        invocation: &ToolInvocation,
-        canonical_target: &Path,
-    ) -> Result<Option<serde_json::Value>, MiddlewareError> {
-        let Some(args_obj) = invocation.arguments_json.as_object() else {
-            return Ok(None);
-        };
-        let mut rewritten_obj: Option<serde_json::Map<String, serde_json::Value>> = None;
-
-        for path_key in PATH_ARG_KEYS {
-            let Some(raw_path) = args_obj.get(*path_key).and_then(serde_json::Value::as_str) else {
-                continue;
-            };
-            if raw_path.starts_with(LOCAL_PLAN_SCHEME) || !Path::new(raw_path).is_absolute() {
-                continue;
-            }
-            let Some(canonical_str) = canonical_target.to_str() else {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: raw_path.to_owned(),
-                    reason: "canonical plan path is not valid UTF-8 and cannot be safely rewritten"
-                        .to_owned(),
-                });
-            };
-            if raw_path != canonical_str {
-                let map = rewritten_obj.get_or_insert_with(|| args_obj.clone());
-                map.insert(
-                    (*path_key).to_owned(),
-                    serde_json::Value::String(canonical_str.to_owned()),
-                );
-            }
-        }
-
-        Ok(rewritten_obj.map(serde_json::Value::Object))
-    }
-
     fn resolve_checked_sandbox_target(&self, raw_target: &str) -> Result<PathBuf, MiddlewareError> {
-        let Some(confined_dir) =
-            open_dir_rejecting_ancestor_symlinks(&self.session_plan_dir, raw_target, true)?
-        else {
+        let Some(confined_dir) = open_sandbox_dir(&self.session_plan_dir, raw_target, true)? else {
             return Ok(self.resolved_file_path.clone());
         };
+        let canonical_dir =
+            canonicalize_dir(&self.session_plan_dir, raw_target, "session plan directory")?;
+        if canonical_dir != self.session_plan_dir {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: raw_target.to_owned(),
+                reason: "session plan directory canonical path drifted from confined sandbox root"
+                    .to_owned(),
+            });
+        }
         verify_plan_file_not_symlink_under_dir(
             &confined_dir,
             self.relative_path.as_str(),
             raw_target,
         )?;
-        let canonical_dir =
-            canonicalize_dir(&self.session_plan_dir, raw_target, "session plan directory")?;
         Ok(canonical_dir.join(self.relative_path.as_str()))
     }
 }

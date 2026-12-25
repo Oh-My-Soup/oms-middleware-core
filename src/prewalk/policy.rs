@@ -11,18 +11,17 @@ use oms_contracts::{
     BranchId, CapabilitySpec, ContentDigest, ExecutionContextScope, LogicalCallId,
     RelativeResourcePath, ResourceHandleId, SessionId, SpeculationClass,
 };
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
+#[cfg(target_os = "macos")]
+use oms_platform_user::canonicalize;
 
 use crate::{
     error::MiddlewareError,
     plan_mode::{
         DEFAULT_PLAN_SANDBOX_ROOT_HANDLE, LOCAL_PLAN_SCHEME, PlanApprovalEpochs,
-        plan_sandbox_disk::{
-            open_dir_rejecting_ancestor_symlinks, verify_plan_file_not_symlink_under_dir,
-        },
-        plan_write_policy::{
-            PATH_ARG_KEYS, extract_hashline_patch_targets, is_destructive_tool_id,
-            validate_write_arguments,
-        },
+        plan_sandbox_disk::verify_plan_file_not_symlink_under_dir,
+        plan_sandbox_hashline::extract_hashline_patch_targets,
+        plan_write_policy::validate_write_tool_and_arguments,
     },
     prewalk::PrewalkArtifact,
 };
@@ -62,15 +61,6 @@ pub(super) fn permits_armed_plan_write(
     let sandbox_root_handle = resolve_prewalk_sandbox_root_handle(allowed_plan_root_handle)?;
     let expected_subpath = validate_allowed_plan_path(allowed_plan_write_path)?;
 
-    if is_destructive_tool_id(&invocation.tool_id) {
-        return Err(MiddlewareError::PlanSandboxViolation {
-            target: invocation.tool_id.clone(),
-            reason:
-                "deleting, removing, renaming, or truncating files is forbidden during Prewalk planning"
-                    .to_owned(),
-        });
-    }
-
     verify_prewalk_granted_capabilities(
         &sandbox_root_handle,
         &expected_subpath,
@@ -86,7 +76,7 @@ pub(super) fn permits_armed_plan_write(
         });
     };
 
-    validate_write_arguments(args_obj)?;
+    validate_write_tool_and_arguments(&invocation.tool_id, args_obj)?;
 
     let arg_root_handle = match args_obj.get("root_handle") {
         Some(serde_json::Value::String(raw)) => {
@@ -117,22 +107,20 @@ pub(super) fn permits_armed_plan_write(
 
     let mut verified_any = false;
 
-    for path_key in PATH_ARG_KEYS {
-        if let Some(raw_val) = args_obj.get(*path_key) {
-            let Some(raw_path) = raw_val.as_str() else {
-                return Err(MiddlewareError::PlanSandboxViolation {
-                    target: (*path_key).to_owned(),
-                    reason: format!("argument `{path_key}` must be a string"),
-                });
-            };
-            verify_target_matches_allowed(
-                raw_path,
-                allowed_plan_write_path,
-                &sandbox_root_handle,
-                arg_root_handle.as_ref(),
-            )?;
-            verified_any = true;
-        }
+    if let Some(raw_val) = args_obj.get("path") {
+        let Some(raw_path) = raw_val.as_str() else {
+            return Err(MiddlewareError::PlanSandboxViolation {
+                target: "path".to_owned(),
+                reason: "argument `path` must be a string".to_owned(),
+            });
+        };
+        verify_target_matches_allowed(
+            raw_path,
+            allowed_plan_write_path,
+            &sandbox_root_handle,
+            arg_root_handle.as_ref(),
+        )?;
+        verified_any = true;
     }
 
     if let Some(patch_val) = args_obj.get("patch") {
@@ -426,6 +414,81 @@ fn verify_absolute_plan_path_on_disk(
         verify_plan_file_not_symlink_under_dir(&confined_parent, file_name, raw_target)?;
     }
     Ok(())
+}
+
+/// Open `dir` via [`ConfinedRoot::open`] while rejecting symlinks at `dir` or any non-root
+/// ancestor (preserving trusted macOS `/var`, `/tmp`, `/etc` root symlinks).
+fn open_dir_rejecting_ancestor_symlinks(
+    dir: &Path,
+    target_display: &str,
+    allow_missing: bool,
+) -> Result<Option<ConfinedRoot>, MiddlewareError> {
+    let mut chain: Vec<&Path> = dir
+        .ancestors()
+        .filter(|anc| !anc.as_os_str().is_empty())
+        .collect();
+    chain.reverse();
+
+    let Some((leaf_dir, strict_ancestors)) = chain.split_last() else {
+        return Err(MiddlewareError::PlanSandboxViolation {
+            target: target_display.to_owned(),
+            reason: "directory path has no inspectable components".to_owned(),
+        });
+    };
+
+    for &ancestor in strict_ancestors {
+        if ancestor.parent().is_none() {
+            continue;
+        }
+        match ConfinedRoot::open(ancestor) {
+            Ok(_opened) => {}
+            Err(FsSafeError::SymlinkBlocked { .. }) if is_trusted_macos_root_symlink(ancestor) => {}
+            Err(FsSafeError::NotFound { .. }) if allow_missing => return Ok(None),
+            Err(err) => {
+                return Err(MiddlewareError::PlanSandboxViolation {
+                    target: target_display.to_owned(),
+                    reason: format!(
+                        "ancestor directory `{}` failed confinement check: {err}",
+                        ancestor.display()
+                    ),
+                });
+            }
+        }
+    }
+
+    match ConfinedRoot::open(leaf_dir) {
+        Ok(confined) => Ok(Some(confined)),
+        Err(FsSafeError::SymlinkBlocked { .. }) if is_trusted_macos_root_symlink(leaf_dir) => {
+            Err(MiddlewareError::PlanSandboxViolation {
+                target: target_display.to_owned(),
+                reason: "target directory must not itself be a symlink".to_owned(),
+            })
+        }
+        Err(FsSafeError::NotFound { .. }) if allow_missing => Ok(None),
+        Err(err) => Err(MiddlewareError::PlanSandboxViolation {
+            target: target_display.to_owned(),
+            reason: format!(
+                "directory `{}` failed confinement check: {err}",
+                leaf_dir.display()
+            ),
+        }),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_trusted_macos_root_symlink(path: &Path) -> bool {
+    let expected = match path.to_str() {
+        Some("/var") => Path::new("/private/var"),
+        Some("/tmp") => Path::new("/private/tmp"),
+        Some("/etc") => Path::new("/private/etc"),
+        _ => return false,
+    };
+    canonicalize(path).is_ok_and(|resolved| resolved == expected)
+}
+
+#[cfg(not(target_os = "macos"))]
+const fn is_trusted_macos_root_symlink(_path: &Path) -> bool {
+    false
 }
 
 fn has_dot_or_parent_segment(raw: &str) -> bool {

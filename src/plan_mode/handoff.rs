@@ -9,7 +9,11 @@ use oms_contracts::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::plan_mode::slug::PlanSlug;
+use crate::plan_mode::{
+    ApprovedPlan,
+    protection::PlanCompactionProtection,
+    slug::{PlanSlug, extract_markdown_headings},
+};
 
 /// One Markdown heading entry extracted from an approved plan for `ToC` navigation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,34 +51,25 @@ pub struct ApprovedPlanHandoff {
     approved_at_unix_ms: u64,
 }
 
-pub(super) struct ApprovedPlanHandoffParts {
-    pub(super) proposal_id: String,
-    pub(super) session_id: SessionId,
-    pub(super) branch_id: BranchId,
-    pub(super) slug: PlanSlug,
-    pub(super) title: String,
-    pub(super) plan_url: String,
-    pub(super) content: String,
-    pub(super) content_digest: ContentDigest,
-    pub(super) autosave_path: Option<RelativeResourcePath>,
-    pub(super) protected_plan_paths: Vec<String>,
-    pub(super) approved_at_unix_ms: u64,
-}
-
 impl ApprovedPlanHandoff {
-    pub(super) fn from_approved(parts: ApprovedPlanHandoffParts) -> Self {
+    pub(super) fn from_approved(approved: &ApprovedPlan) -> Self {
+        let autosave_path = approved
+            .autosave_payload()
+            .map(|payload| payload.relative_path.clone());
+        let protection =
+            PlanCompactionProtection::from_sandbox(approved.sandbox(), autosave_path.as_ref());
         Self {
-            proposal_id: parts.proposal_id,
-            session_id: parts.session_id,
-            branch_id: parts.branch_id,
-            slug: parts.slug,
-            title: parts.title,
-            plan_url: parts.plan_url,
-            content: parts.content,
-            content_digest: parts.content_digest,
-            autosave_path: parts.autosave_path,
-            protected_plan_paths: parts.protected_plan_paths,
-            approved_at_unix_ms: parts.approved_at_unix_ms,
+            proposal_id: approved.proposal_id().to_owned(),
+            session_id: approved.session_id(),
+            branch_id: approved.branch_id(),
+            slug: approved.sandbox().slug().clone(),
+            title: approved.title().to_owned(),
+            plan_url: approved.sandbox().local_url().to_owned(),
+            content: approved.content().to_owned(),
+            content_digest: approved.content_digest().clone(),
+            autosave_path,
+            protected_plan_paths: protection.protected_plan_paths,
+            approved_at_unix_ms: approved.approved_at_unix_ms(),
         }
     }
 
@@ -180,10 +175,24 @@ impl ApprovedPlanHandoff {
         placement: PromptRegion,
         priority: i32,
     ) -> PromptContribution {
+        self.to_prompt_contribution_with_bytes(module_identity, scope, placement, priority)
+            .0
+    }
+
+    /// Build a typed [`PromptContribution`] together with its exact UTF-8 payload bytes so a
+    /// contribution blob loader can serve and SHA-256-verify the referenced content.
+    pub fn to_prompt_contribution_with_bytes(
+        &self,
+        module_identity: ModuleIdentity,
+        scope: ExecutionContextScope,
+        placement: PromptRegion,
+        priority: i32,
+    ) -> (PromptContribution, Vec<u8>) {
         let rendered = self.render_execution_prompt();
-        let rendered_digest = ContentDigest::sha256_of(rendered.as_bytes());
+        let bytes = rendered.into_bytes();
+        let rendered_digest = ContentDigest::sha256_of(&bytes);
         let content_ref = BlobRef::from_sha256_digest(&rendered_digest);
-        PromptContribution {
+        let contribution = PromptContribution {
             module_identity,
             contribution_id: format!("plan-handoff-{}", self.slug.as_str()),
             placement,
@@ -191,42 +200,25 @@ impl ApprovedPlanHandoff {
             priority,
             scope,
             content_ref,
-            estimated_cost: (rendered.len() as u64).div_ceil(4).saturating_add(8),
+            estimated_cost: (bytes.len() as u64).div_ceil(4).saturating_add(8),
             provenance: format!(
                 "plan_handoff:{}:{}",
                 self.slug.as_str(),
                 self.content_digest.as_hex()
             ),
-        }
+        };
+        (contribution, bytes)
     }
 
     /// Extract Markdown headings (`#`..`######`) with lightweight inline formatting stripped.
     pub fn table_of_contents(&self) -> Vec<PlanHeading> {
-        let mut headings = Vec::new();
-        let mut in_fence = false;
-        for raw_line in self.content.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                in_fence = !in_fence;
-                continue;
-            }
-            if in_fence {
-                continue;
-            }
-            let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
-            if (1..=6).contains(&hashes) {
-                let rest = trimmed.get(hashes..).unwrap_or_default();
-                if rest.starts_with([' ', '\t']) {
-                    let title = strip_inline_markdown(rest.trim());
-                    if !title.is_empty() {
-                        if let Ok(level) = u8::try_from(hashes) {
-                            headings.push(PlanHeading { level, title });
-                        }
-                    }
-                }
-            }
-        }
-        headings
+        extract_markdown_headings(&self.content)
+            .into_iter()
+            .filter_map(|(level, raw_title)| {
+                let title = strip_inline_markdown(raw_title);
+                (!title.is_empty()).then_some(PlanHeading { level, title })
+            })
+            .collect()
     }
 }
 
@@ -320,10 +312,7 @@ fn parse_markdown_link(chars: &[char], open_bracket: usize) -> Option<(String, u
 }
 
 fn push_line(out: &mut String, args: fmt::Arguments<'_>) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "writing into a String is infallible"
-    )]
-    let _ = out.write_fmt(args);
-    out.push('\n');
+    if out.write_fmt(args).is_ok() {
+        out.push('\n');
+    }
 }

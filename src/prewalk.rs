@@ -14,9 +14,10 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalDecision, ApprovalRequest, BlobRef, BranchId, ContentDigest, ExecutionContextScope,
-    LogicalCallId, MiddlewareProposal, ModuleIdentity, PromptContribution, PromptRegion,
-    SchedulingClass, SessionId, ToolInvocation, TrustClass,
+    ApprovalDecision, ApprovalRequest, BlobRef, BranchId, CapabilityEpoch, ContentDigest,
+    ExecutionContextScope, LeaseEpoch, LogicalCallId, MiddlewareProposal, ModuleIdentity,
+    PolicyEpoch, PromptContribution, PromptRegion, SchedulingClass, SessionId, ToolInvocation,
+    TrustClass,
 };
 use oms_sdk::{Middleware, SdkError, TrustedApprovalChannel};
 
@@ -299,7 +300,11 @@ impl PrewalkController {
             plan_url,
             content,
             now_unix_ms,
-            PlanApprovalEpochs::default(),
+            PlanApprovalEpochs::new(
+                LeaseEpoch::initial(),
+                PolicyEpoch::initial(),
+                CapabilityEpoch::initial(),
+            ),
             LogicalCallId::initial(),
         )
     }

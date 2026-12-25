@@ -15,11 +15,12 @@ use std::{
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalDecision, ArtifactDigest, BlobRef, BranchId, CanonicalMessage, CapabilitySpec,
-    ContentBlock, ExecutionContextScope, ExecutionOwner, LogicalCallId, MessageRole,
-    MiddlewareProposal, ModuleId, ModuleIdentity, ModuleTransport, PromptRegion, PublisherId,
-    ResourceHandleId, SessionId, SpanRange, StoreTrustRootId, TargetTriple, ThinkingEffort,
-    ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput, ToolResultBlock, TurnId,
+    ApprovalDecision, ArtifactDigest, BlobRef, BranchId, CanonicalMessage, CapabilityEpoch,
+    CapabilitySpec, ContentBlock, ExecutionContextScope, ExecutionOwner, LeaseEpoch, LogicalCallId,
+    MessageRole, MiddlewareProposal, ModuleId, ModuleIdentity, ModuleTransport, PolicyEpoch,
+    PromptRegion, PublisherId, ResourceHandleId, SessionId, SpanRange, StoreTrustRootId,
+    TargetTriple, ThinkingEffort, ToolCallSpec, ToolInvocation, ToolOutcome, ToolOutput,
+    ToolResultBlock, TurnId,
 };
 use oms_middleware_core::{
     AgentMode, AutoPrewalkPolicy, BoardWriteGuardConfig, BoardWriteGuardMiddleware,
@@ -1335,7 +1336,11 @@ async fn prewalk_controller_blocks_writes_during_planning_and_hands_off_after_va
         .approve_handoff(
             &artifact.content_digest,
             &decision,
-            PlanApprovalEpochs::default(),
+            PlanApprovalEpochs::new(
+                LeaseEpoch::initial(),
+                PolicyEpoch::initial(),
+                CapabilityEpoch::initial(),
+            ),
             1_300,
         )
         .unwrap();

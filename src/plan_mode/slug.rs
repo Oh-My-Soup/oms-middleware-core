@@ -29,7 +29,7 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
 ///
 /// Accepts `1..=64` ASCII bytes starting and ending with `[a-z0-9]`, with `[a-z0-9_-]` inside,
 /// and rejects path separators, traversal sequences, NUL bytes, and Windows reserved names
-/// fail-closed on both construction and deserialization (`CS-34`, `CS-82`).
+/// fail-closed on both construction and deserialization (`CS-34`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct PlanSlug(String);
@@ -276,19 +276,66 @@ fn truncate_slug_at_boundary(slug: &str, max_len: usize) -> &str {
     prefix
 }
 
-fn first_level_one_heading(plan_content: &str) -> Option<&str> {
-    for raw_line in plan_content.lines() {
+/// Extract all ATX Markdown headings (`#`..`######`) while skipping fenced code blocks
+/// (`` ``` `` and `~~~`), returning `(level, raw_heading_text)` pairs in document order.
+pub(super) fn extract_markdown_headings(markdown: &str) -> Vec<(u8, &str)> {
+    let mut headings = Vec::new();
+    let mut open_fence: Option<(u8, usize)> = None;
+
+    for raw_line in markdown.lines() {
         let trimmed = raw_line.trim();
-        if let Some(rest) = trimmed.strip_prefix('#') {
+        if let Some((fence_byte, fence_len)) = open_fence {
+            let count = trimmed
+                .bytes()
+                .take_while(|&byte| byte == fence_byte)
+                .count();
+            if count >= fence_len
+                && trimmed
+                    .get(count..)
+                    .is_some_and(|rest| rest.trim().is_empty())
+            {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(&first_byte) = trimmed.as_bytes().first() {
+            if matches!(first_byte, b'`' | b'~') {
+                let count = trimmed
+                    .bytes()
+                    .take_while(|&byte| byte == first_byte)
+                    .count();
+                if count >= 3 {
+                    // Backtick info strings cannot contain backticks per CommonMark.
+                    let rest = trimmed.get(count..).unwrap_or_default();
+                    if first_byte == b'~' || !rest.contains('`') {
+                        open_fence = Some((first_byte, count));
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+        if (1..=6).contains(&hashes) {
+            let rest = trimmed.get(hashes..).unwrap_or_default();
             if rest.starts_with([' ', '\t']) {
                 let heading = rest.trim();
                 if !heading.is_empty() {
-                    return Some(heading);
+                    if let Ok(level) = u8::try_from(hashes) {
+                        headings.push((level, heading));
+                    }
                 }
             }
         }
     }
-    None
+
+    headings
+}
+
+fn first_level_one_heading(plan_content: &str) -> Option<&str> {
+    extract_markdown_headings(plan_content)
+        .into_iter()
+        .find_map(|(level, heading)| (level == 1).then_some(heading))
 }
 
 fn sanitize_display_title(raw: &str) -> String {

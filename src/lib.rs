@@ -14,7 +14,7 @@
 //!    with [`RepeatMode`], [`InterruptMode`], path globs, and `oms ttsr` diagnostics.
 //! 5. [`ModeGateMiddleware`] (`modes`): `AgentMode::{Normal, Plan, Goal, Prewalk}` tool gate.
 //! 6. [`PlanModeState`] (`plan_mode`): full typed Plan Mode lifecycle (`Inactive`, `Planning`,
-//!    `AwaitingReview`, `Approved`), exact-file `local://<slug>-plan.md` sandbox confinement, R16
+//!    `AwaitingReview`, `Approved`), exact-file `<slug>-plan.md` sandbox confinement, R16
 //!    trusted approval channel verification, `.oms/plans/<slug>.md` autosave payloads, compaction
 //!    protection metadata, [`ApprovedPlanHandoff`], and deterministic [`PlanModelTransition`].
 //! 7. [`GoalController`] (`goal`): autonomous Goal Mode continuation controller with progress
@@ -65,9 +65,9 @@ pub use goal::{
     parse_duration_ms, parse_usd_micros,
 };
 pub use handoff::{
-    CompactionEpochBoundary, DEFAULT_HANDOFF_PROMPT, DEFAULT_LOCAL_HANDOFF_PROMPT,
-    HandoffCompaction, HandoffConfig, HandoffHookInput, HandoffHookOutcome, HandoffPlanRequest,
-    HandoffSideRequest, LocalHandoffResult,
+    CompactionEpochBoundary, DEFAULT_HANDOFF_PROMPT, HandoffCompaction, HandoffConfig,
+    HandoffHookInput, HandoffHookOutcome, HandoffMode, HandoffPlanRequest, HandoffSideRequest,
+    LocalHandoffRequest, LocalHandoffResult,
 };
 pub use loop_mode::{
     DEFAULT_HARD_MAX_LOOP_ITERATIONS, DEFAULT_LOOP_CONDITION_TIMEOUT_MS, LoopCommandOutcome,
@@ -89,9 +89,10 @@ pub use plan_mode::{
     MAX_AUTOSAVE_CANDIDATES, MAX_PLAN_CONTENT_BYTES, MAX_PLAN_FEEDBACK_BYTES, MAX_PLAN_REVISIONS,
     MAX_PLAN_SLUG_LEN, MAX_PLAN_TITLE_LEN, ModelSelectionSnapshot, PLAN_APPROVAL_TOOL_ID,
     PlanApprovalEpochs, PlanAutosavePayload, PlanCompactionProtection, PlanHeading,
-    PlanModeSettings, PlanModeState, PlanModelTransition, PlanProposal, PlanReviewOutcome,
-    PlanSandbox, PlanSlug, ResolvedPlanModel, SubmitPlanProposalRequest, autosave_candidate_path,
-    autosave_relative_path, resolve_plan_title, sanitize_autosave_slug, strip_inline_markdown,
+    PlanModeSettings, PlanModeState, PlanModelTransition, PlanProposal, PlanReviewLiveContext,
+    PlanReviewOutcome, PlanSandbox, PlanSlug, PlanThinkingEffort, ResolvedPlanModel,
+    SubmitPlanProposalRequest, autosave_candidate_path, autosave_relative_path, resolve_plan_title,
+    sanitize_autosave_slug, strip_inline_markdown,
 };
 pub use prewalk::{
     AUTO_PREWALK_MIN_PROBABILITY_BPS, AutoPrewalkPolicy, HeuristicPrewalkClassifier,
