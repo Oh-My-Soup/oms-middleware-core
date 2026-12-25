@@ -42,7 +42,7 @@ pub(super) fn collect_patch_header_paths(
     }
 
     let effective = unwrap_heredoc_slice(patch_text);
-    let effective_trimmed = effective.trim();
+    let effective_trimmed = effective.trim().trim_start_matches('\u{FEFF}').trim();
     if effective_trimmed.is_empty() {
         return;
     }
@@ -143,48 +143,93 @@ pub(super) fn collect_patch_header_paths(
     }
 }
 
-/// Strip an outer shell heredoc wrapper (`<<EOF`, `<<'EOF'`, or `<<"EOF"` ... `EOF`) if present,
-/// returning the inner slice without allocation.
+/// Strip leading UTF-8 BOM(s) and, if present, an outer shell heredoc wrapper
+/// (`<<EOF`, `<<'EOF'`, or `<<"EOF"` ... `EOF`) using Unicode `str::trim()` blank-line
+/// detection, then strip any leading UTF-8 BOM from the unwrapped inner slice.
 fn unwrap_heredoc_slice(raw: &str) -> &str {
-    let trimmed = raw.trim_matches([' ', '\t', '\r', '\n']);
-    let Some(first_nl) = trimmed.find(['\n', '\r']) else {
-        return raw;
-    };
-    let first_line = trimmed.get(..first_nl).unwrap_or("").trim();
-    if !matches!(first_line, "<<EOF" | "<<'EOF'" | "<<\"EOF\"") {
-        return raw;
-    }
-    let Some(last_nl) = trimmed.rfind(['\n', '\r']) else {
-        return raw;
-    };
-    if last_nl <= first_nl {
-        return raw;
-    }
-    let last_line = trimmed
-        .get(last_nl.saturating_add(1)..)
-        .unwrap_or("")
-        .trim();
-    if last_line != "EOF" {
-        return raw;
+    let without_bom = raw.trim_start_matches('\u{FEFF}');
+    let bytes = without_bom.as_bytes();
+    let mut cursor = 0usize;
+    let mut first_line_info: Option<(&str, usize)> = None;
+
+    while cursor < bytes.len() {
+        let line_start = cursor;
+        while let Some(&byte) = bytes.get(cursor) {
+            if byte == b'\n' || byte == b'\r' {
+                break;
+            }
+            cursor = cursor.saturating_add(1);
+        }
+        let line_end = cursor;
+        let next_start = if bytes.get(cursor) == Some(&b'\r')
+            && bytes.get(cursor.saturating_add(1)) == Some(&b'\n')
+        {
+            cursor.saturating_add(2)
+        } else if cursor < bytes.len() {
+            cursor.saturating_add(1)
+        } else {
+            cursor
+        };
+        let line = without_bom.get(line_start..line_end).unwrap_or("");
+        let clean = line.trim().trim_start_matches('\u{FEFF}');
+        if !clean.is_empty() {
+            first_line_info = Some((clean, next_start));
+            break;
+        }
+        cursor = next_start;
     }
 
-    let mut inner_start = first_nl.saturating_add(1);
-    if trimmed.as_bytes().get(first_nl) == Some(&b'\r')
-        && trimmed.as_bytes().get(inner_start) == Some(&b'\n')
-    {
-        inner_start = inner_start.saturating_add(1);
+    let Some((first_line, inner_start)) = first_line_info else {
+        return without_bom;
+    };
+    if !matches!(first_line, "<<EOF" | "<<'EOF'" | "<<\"EOF\"") {
+        return without_bom;
     }
-    let mut inner_end = last_nl;
-    if trimmed.as_bytes().get(last_nl) == Some(&b'\n')
-        && inner_end > inner_start
-        && trimmed.as_bytes().get(inner_end.saturating_sub(1)) == Some(&b'\r')
-    {
-        inner_end = inner_end.saturating_sub(1);
+
+    let mut end_cursor = bytes.len();
+    let mut last_line_info: Option<(&str, usize)> = None;
+
+    while end_cursor > inner_start {
+        let line_end = end_cursor;
+        let mut scan = end_cursor;
+        while scan > inner_start {
+            let prev = scan.saturating_sub(1);
+            if matches!(bytes.get(prev), Some(b'\n' | b'\r')) {
+                break;
+            }
+            scan = prev;
+        }
+        let line_start = scan;
+        let prev_end = if line_start > inner_start
+            && bytes.get(line_start.saturating_sub(1)) == Some(&b'\n')
+            && line_start.saturating_sub(1) > inner_start
+            && bytes.get(line_start.saturating_sub(2)) == Some(&b'\r')
+        {
+            line_start.saturating_sub(2)
+        } else if line_start > inner_start {
+            line_start.saturating_sub(1)
+        } else {
+            line_start
+        };
+        let line = without_bom.get(line_start..line_end).unwrap_or("");
+        let clean = line.trim().trim_start_matches('\u{FEFF}');
+        if !clean.is_empty() {
+            last_line_info = Some((clean, prev_end));
+            break;
+        }
+        end_cursor = prev_end;
     }
-    if inner_end < inner_start {
-        return "";
+
+    let Some((last_line, inner_end)) = last_line_info else {
+        return without_bom;
+    };
+    if last_line != "EOF" {
+        return without_bom;
     }
-    trimmed.get(inner_start..inner_end).unwrap_or(raw)
+    without_bom
+        .get(inner_start..inner_end)
+        .unwrap_or(without_bom)
+        .trim_start_matches('\u{FEFF}')
 }
 
 /// Parse Magic / Replace JSON-in-`patch` payloads (`{...}` or JSON arrays `[{...}, ...]`).

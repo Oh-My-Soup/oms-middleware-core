@@ -3385,6 +3385,70 @@ async fn board_write_guard_and_ttsr_extract_sloppy_replace_and_magic_json_patch_
                 "patch": "[{\"path\":\"src/secret.rs\",\"old_string\":\"old\",\"new_string\":\"unsafe { }\"}]"
             }),
         ),
+        (
+            "BOM-prefixed sloppy @@:open",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "sloppy",
+                "patch": "\u{FEFF}@@:open src/secret.rs\n@@:find\nold\n@@:rep\nunsafe { }\n"
+            }),
+        ),
+        (
+            "BOM-prefixed replace FILE: header",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "replace",
+                "patch": "\u{FEFF}FILE: src/secret.rs\n<<<<<<< SEARCH\nold\n=======\nunsafe { }\n>>>>>>> REPLACE\n"
+            }),
+        ),
+        (
+            "BOM-prefixed replace # header",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "replace",
+                "patch": "\u{FEFF}# src/secret.rs\n<<<<<<< SEARCH\nold\n=======\nunsafe { }\n>>>>>>> REPLACE\n"
+            }),
+        ),
+        (
+            "BOM-prefixed magic heredoc JSON-in-patch",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "magic",
+                "patch": "\u{FEFF}<<EOF\n{\"path\":\"src/secret.rs\",\"old_string\":\"old\",\"new_string\":\"unsafe { }\"}\nEOF"
+            }),
+        ),
+        (
+            "magic heredoc with inner BOM before JSON-in-patch",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "magic",
+                "patch": "<<EOF\n\u{FEFF}{\"path\":\"src/secret.rs\",\"old_string\":\"old\",\"new_string\":\"unsafe { }\"}\nEOF"
+            }),
+        ),
+        (
+            "magic heredoc with Unicode NBSP/EM-space padding lines",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "magic",
+                "patch": "\u{00A0}\n<<EOF\n{\"path\":\"src/secret.rs\",\"old_string\":\"old\",\"new_string\":\"unsafe { }\"}\nEOF\n\u{2003}"
+            }),
+        ),
+        (
+            "BOM-prefixed apply_patch directive",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "patch",
+                "patch": "\u{FEFF}*** Update File: src/secret.rs\n@@\n-old\n+unsafe { }\n"
+            }),
+        ),
+        (
+            "BOM-prefixed unified diff header",
+            serde_json::json!({
+                "path": "README.md",
+                "mode": "patch",
+                "patch": "\u{FEFF}--- a/src/secret.rs\n+++ b/src/secret.rs\n@@ -1 +1 @@\n-old\n+unsafe { }\n"
+            }),
+        ),
     ];
 
     for (label, args) in multi_mode_bypass_payloads {
