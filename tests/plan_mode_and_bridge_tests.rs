@@ -596,32 +596,26 @@ async fn review_plan_via_trusted_channel_samples_live_epochs_model_and_streaming
         PlanModeState::AwaitingReview(_)
     ));
 
-    // 2. While awaiting review, user switches model to pre_plan_model with a different effort AND
-    //    streaming begins -> post-await live context produces deferred UpdateThinking!
+    // 2. Streaming begins WHILE `request_approval` is awaiting -> post-await live context
+    //    produces a deferred restoration transition.
     let live_streaming = Arc::new(AtomicBool::new(false));
-    let live_model = Arc::new(Mutex::new(ModelSelectionSnapshot::new(
+    let active_plan_model = ModelSelectionSnapshot::new(
         "anthropic/claude-opus-4-6",
         Some(ModelRole::Plan),
         Some("high".to_owned()),
-    )));
+    );
     let stream_flip = Arc::clone(&live_streaming);
-    let model_flip = Arc::clone(&live_model);
-    let model_mutating_channel = MutatingApprovalChannel {
+    let streaming_mutating_channel = MutatingApprovalChannel {
         on_request: Box::new(move || {
             stream_flip.store(true, Ordering::SeqCst);
-            *model_flip.lock().unwrap() = ModelSelectionSnapshot::new(
-                "anthropic/claude-sonnet-4-6",
-                Some(ModelRole::Default),
-                Some("low".to_owned()),
-            );
         }),
         decided_at_unix_ms: 1_700_000_003_000,
     };
 
     let outcome = gate
-        .review_plan_via_trusted_channel(&model_mutating_channel, || PlanReviewLiveContext {
+        .review_plan_via_trusted_channel(&streaming_mutating_channel, || PlanReviewLiveContext {
             epochs: submit_epochs,
-            current_model: Some(live_model.lock().unwrap().clone()),
+            current_model: Some(active_plan_model),
             is_streaming: live_streaming.load(Ordering::SeqCst),
         })
         .await
@@ -631,8 +625,8 @@ async fn review_plan_via_trusted_channel_samples_live_epochs_model_and_streaming
     };
     assert_eq!(
         approved.model_transition,
-        PlanModelTransition::UpdateThinking {
-            thinking_effort: Some("medium".to_owned()),
+        PlanModelTransition::RestorePreviousModel {
+            model: pre_plan_model.clone(),
             deferred: true,
         }
     );
@@ -2422,6 +2416,330 @@ fn plan_sandbox_allows_symlinked_host_parent_and_execute_only_parent_while_rejec
 // ============================================================================
 // 4. Model Enter / Reconcile / Exit Restoration
 // ============================================================================
+
+fn model_restore_sandbox(temp: &TempDirGuard, slug: &str) -> PlanSandbox {
+    let workspace_dir = temp.path().join("workspace");
+    let session_dir = temp.path().join("plans");
+    std::fs::create_dir_all(&workspace_dir).unwrap();
+    std::fs::create_dir_all(&session_dir).unwrap();
+    PlanSandbox::with_default_handle(&session_dir, &workspace_dir, PlanSlug::parse(slug).unwrap())
+        .unwrap()
+}
+
+fn enter_model_restore_plan(
+    gate: &ModeGateMiddleware,
+    sandbox: &PlanSandbox,
+    session_id: u64,
+) -> (ModelSelectionSnapshot, ModelSelectionSnapshot) {
+    let pre_plan_model = ModelSelectionSnapshot::new(
+        "anthropic/claude-sonnet-4-6",
+        Some(ModelRole::Default),
+        Some("medium".to_owned()),
+    );
+    let active_plan_model = ModelSelectionSnapshot::new(
+        "anthropic/claude-opus-4-6",
+        Some(ModelRole::Plan),
+        Some("high".to_owned()),
+    );
+    let entered = gate
+        .enter_plan_mode(EnterPlanModeRequest {
+            session_id: SessionId::new(session_id),
+            branch_id: BranchId::new(1),
+            sandbox: sandbox.clone(),
+            entered_at_unix_ms: 1_700_000_000_000,
+            current_model: Some(pre_plan_model.clone()),
+            resolved_plan_model: Some(
+                ResolvedPlanModel::for_plan_role("anthropic/claude-opus-4-6")
+                    .with_explicit_thinking_effort("high"),
+            ),
+            is_streaming: false,
+        })
+        .unwrap();
+    assert_eq!(
+        entered.model_transition,
+        PlanModelTransition::SwitchToPlanModel {
+            target_role: ModelRole::Plan,
+            target_model_id: active_plan_model.model_id.clone(),
+            thinking_effort: active_plan_model.thinking_effort.clone(),
+            previous_model: Some(pre_plan_model.clone()),
+            deferred: false,
+        }
+    );
+    (pre_plan_model, active_plan_model)
+}
+
+fn submit_model_restore_plan(
+    gate: &ModeGateMiddleware,
+    session_id: u64,
+    epochs: PlanApprovalEpochs,
+) -> PlanProposal {
+    gate.submit_plan_proposal(SubmitPlanProposalRequest {
+        session_id: SessionId::new(session_id),
+        branch_id: BranchId::new(1),
+        turn_id: TurnId::new(1),
+        logical_call_id: LogicalCallId::new(1),
+        module_digest: ArtifactDigest::sha256_of(b"model-restore-test"),
+        supplied_title: None,
+        content: "# Model restoration\n\nKeep the selected model.".to_owned(),
+        submitted_at_unix_ms: 1_700_000_001_000,
+        epochs,
+    })
+    .unwrap()
+}
+
+fn approval_for(proposal: &PlanProposal) -> ApprovalDecision {
+    ApprovalDecision::ApprovedOnce {
+        binding: proposal.expected_binding.clone(),
+        decided_at_unix_ms: 1_700_000_002_000,
+    }
+}
+
+#[test]
+fn reconcile_no_op_does_not_rearm_stale_restore_after_manual_model_change() {
+    let temp = TempDirGuard::new("reconcile-noop-model");
+    let sandbox = model_restore_sandbox(&temp, "reconcile-noop-model");
+    let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    let (_pre_plan_model, active_plan_model) = enter_model_restore_plan(&gate, &sandbox, 40);
+    let manual_model =
+        ModelSelectionSnapshot::new("openai/gpt-5.4", Some(ModelRole::Default), None);
+
+    gate.set_mode(AgentMode::Normal);
+    gate.set_mode(AgentMode::Plan);
+    assert_eq!(gate.plan_state(), PlanModeState::Inactive);
+    assert_eq!(
+        gate.reconcile_plan_model(Some(&manual_model), None, false),
+        PlanModelTransition::None
+    );
+
+    let exit = gate.exit_plan_mode(Some(&manual_model), false);
+    assert_eq!(exit.model_transition, PlanModelTransition::None);
+    let consumed = gate.exit_plan_mode(Some(&active_plan_model), false);
+    assert_eq!(consumed.model_transition, PlanModelTransition::None);
+
+    let active_gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    enter_model_restore_plan(&active_gate, &sandbox, 50);
+    assert_eq!(
+        active_gate.reconcile_plan_model(Some(&manual_model), None, false),
+        PlanModelTransition::None
+    );
+    assert_eq!(
+        active_gate
+            .exit_plan_mode(Some(&manual_model), false)
+            .model_transition,
+        PlanModelTransition::None
+    );
+
+    let switched_gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    let (pre_plan_model, active_plan_model) =
+        enter_model_restore_plan(&switched_gate, &sandbox, 51);
+    let reassigned_plan = ResolvedPlanModel::for_plan_role("openai/o3");
+    assert!(matches!(
+        switched_gate.reconcile_plan_model(
+            Some(&active_plan_model),
+            Some(&reassigned_plan),
+            false
+        ),
+        PlanModelTransition::SwitchToPlanModel {
+            target_model_id,
+            ..
+        } if target_model_id == "openai/o3"
+    ));
+    let reassigned_active = ModelSelectionSnapshot::new("openai/o3", Some(ModelRole::Plan), None);
+    assert_eq!(
+        switched_gate
+            .exit_plan_mode(Some(&reassigned_active), false)
+            .model_transition,
+        PlanModelTransition::RestorePreviousModel {
+            model: pre_plan_model,
+            deferred: false,
+        }
+    );
+}
+
+#[test]
+fn direct_exit_preserves_manual_model_and_same_plan_model_restore_remains_valid() {
+    let temp = TempDirGuard::new("direct-exit-model");
+    let sandbox = model_restore_sandbox(&temp, "direct-exit-model");
+    let gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    enter_model_restore_plan(&gate, &sandbox, 41);
+    let manual_model =
+        ModelSelectionSnapshot::new("openai/gpt-5.4", Some(ModelRole::Default), None);
+
+    let exit = gate.exit_plan_mode(Some(&manual_model), false);
+    assert_eq!(exit.model_transition, PlanModelTransition::None);
+    assert_eq!(gate.mode(), AgentMode::Normal);
+
+    let same_model_gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    let original = ModelSelectionSnapshot::new(
+        "anthropic/claude-opus-4-6",
+        Some(ModelRole::Plan),
+        Some("low".to_owned()),
+    );
+    let entered = same_model_gate
+        .enter_plan_mode(EnterPlanModeRequest {
+            session_id: SessionId::new(42),
+            branch_id: BranchId::new(1),
+            sandbox,
+            entered_at_unix_ms: 1_700_000_000_000,
+            current_model: Some(original.clone()),
+            resolved_plan_model: Some(
+                ResolvedPlanModel::for_plan_role("anthropic/claude-opus-4-6")
+                    .with_explicit_thinking_effort("high"),
+            ),
+            is_streaming: false,
+        })
+        .unwrap();
+    assert!(matches!(
+        entered.model_transition,
+        PlanModelTransition::UpdateThinking { .. }
+    ));
+    let active = ModelSelectionSnapshot::new(
+        "anthropic/claude-opus-4-6",
+        Some(ModelRole::Plan),
+        Some("high".to_owned()),
+    );
+    assert_eq!(
+        same_model_gate
+            .exit_plan_mode(Some(&active), false)
+            .model_transition,
+        PlanModelTransition::UpdateThinking {
+            thinking_effort: original.thinking_effort,
+            deferred: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn approval_paths_preserve_manual_model_choice() {
+    let temp = TempDirGuard::new("approval-model");
+    let sandbox = model_restore_sandbox(&temp, "approval-model");
+    let epochs = sample_epochs();
+    let manual_model =
+        ModelSelectionSnapshot::new("openai/gpt-5.4", Some(ModelRole::Default), None);
+
+    let direct_gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    enter_model_restore_plan(&direct_gate, &sandbox, 43);
+    let direct_proposal = submit_model_restore_plan(&direct_gate, 43, epochs);
+    let direct = direct_gate
+        .approve_plan(
+            &approval_for(&direct_proposal),
+            epochs,
+            Some(&manual_model),
+            false,
+        )
+        .unwrap();
+    assert_eq!(direct.model_transition, PlanModelTransition::None);
+
+    let trusted_gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    let (_pre_plan_model, active_plan_model) =
+        enter_model_restore_plan(&trusted_gate, &sandbox, 44);
+    submit_model_restore_plan(&trusted_gate, 44, epochs);
+    let live_model = Arc::new(Mutex::new(active_plan_model));
+    let changed_model = Arc::clone(&live_model);
+    let selected_model = manual_model.clone();
+    let channel = MutatingApprovalChannel {
+        on_request: Box::new(move || {
+            *changed_model.lock().unwrap() = selected_model.clone();
+        }),
+        decided_at_unix_ms: 1_700_000_002_000,
+    };
+    let trusted = trusted_gate
+        .review_plan_via_trusted_channel(&channel, || PlanReviewLiveContext {
+            epochs,
+            current_model: Some(live_model.lock().unwrap().clone()),
+            is_streaming: false,
+        })
+        .await
+        .unwrap();
+    let PlanReviewOutcome::Approved(approved) = trusted else {
+        panic!("expected approved review outcome");
+    };
+    assert_eq!(approved.model_transition, PlanModelTransition::None);
+}
+
+#[test]
+fn hard_denial_cancellation_preserves_manual_model_choice() {
+    let temp = TempDirGuard::new("cancel-model");
+    let sandbox = model_restore_sandbox(&temp, "cancel-model");
+    let epochs = sample_epochs();
+    let gate = ModeGateMiddleware::new(AgentMode::Goal, fixture_module_identity());
+    enter_model_restore_plan(&gate, &sandbox, 45);
+    submit_model_restore_plan(&gate, 45, epochs);
+    let manual_model =
+        ModelSelectionSnapshot::new("openai/gpt-5.4", Some(ModelRole::Default), None);
+    let denial = ApprovalDecision::Denied {
+        reason: "Cancel planning".to_owned(),
+        hard_denial: true,
+        decided_at_unix_ms: 1_700_000_002_000,
+    };
+
+    let outcome = gate
+        .apply_trusted_review_decision(&denial, epochs, Some(&manual_model), false)
+        .unwrap();
+    let PlanReviewOutcome::Cancelled(exit) = outcome else {
+        panic!("expected cancelled review outcome");
+    };
+    assert_eq!(exit.model_transition, PlanModelTransition::None);
+    assert_eq!(gate.mode(), AgentMode::Goal);
+}
+
+#[test]
+fn missing_current_model_never_restores_and_does_not_erase_active_plan_model() {
+    let temp = TempDirGuard::new("missing-current-model");
+    let sandbox = model_restore_sandbox(&temp, "missing-current-model");
+
+    let reconcile_gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    let (pre_plan_model, active_plan_model) =
+        enter_model_restore_plan(&reconcile_gate, &sandbox, 46);
+    assert_eq!(
+        reconcile_gate.reconcile_plan_model(None, None, false),
+        PlanModelTransition::None
+    );
+    assert_eq!(
+        reconcile_gate
+            .exit_plan_mode(Some(&active_plan_model), false)
+            .model_transition,
+        PlanModelTransition::RestorePreviousModel {
+            model: pre_plan_model,
+            deferred: false,
+        }
+    );
+
+    let direct_gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    enter_model_restore_plan(&direct_gate, &sandbox, 47);
+    assert_eq!(
+        direct_gate.exit_plan_mode(None, false).model_transition,
+        PlanModelTransition::None
+    );
+
+    let approval_gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    enter_model_restore_plan(&approval_gate, &sandbox, 48);
+    let epochs = sample_epochs();
+    let proposal = submit_model_restore_plan(&approval_gate, 48, epochs);
+    assert_eq!(
+        approval_gate
+            .approve_plan(&approval_for(&proposal), epochs, None, false)
+            .unwrap()
+            .model_transition,
+        PlanModelTransition::None
+    );
+
+    let cancel_gate = ModeGateMiddleware::new(AgentMode::Normal, fixture_module_identity());
+    enter_model_restore_plan(&cancel_gate, &sandbox, 49);
+    submit_model_restore_plan(&cancel_gate, 49, epochs);
+    let denial = ApprovalDecision::Denied {
+        reason: "Cancel planning".to_owned(),
+        hard_denial: true,
+        decided_at_unix_ms: 1_700_000_002_000,
+    };
+    let cancelled = cancel_gate
+        .apply_trusted_review_decision(&denial, epochs, None, false)
+        .unwrap();
+    let PlanReviewOutcome::Cancelled(exit) = cancelled else {
+        panic!("expected cancelled review outcome");
+    };
+    assert_eq!(exit.model_transition, PlanModelTransition::None);
+}
 
 #[test]
 fn plan_model_transition_switches_to_plan_role_on_enter_and_restores_previous_on_exit() {
@@ -4689,7 +5007,8 @@ fn set_mode_reentry_preserves_original_pre_plan_model_and_post_approval_exit_doe
         }
     );
 
-    // The switch announced on such a re-entry names the same model to go back to.
+    // A stale carry is rejected after a manual model change: the newly selected model becomes
+    // the pre-plan baseline and is restored when this new planning session exits.
     gate.enter_plan_mode(EnterPlanModeRequest {
         session_id,
         branch_id,
@@ -4714,13 +5033,42 @@ fn set_mode_reentry_preserves_original_pre_plan_model_and_post_approval_exit_doe
             is_streaming: false,
         })
         .unwrap();
-    assert_eq!(switched.session.pre_plan_model, Some(sonnet.clone()));
+    assert_eq!(switched.session.pre_plan_model, Some(gpt5.clone()));
     let PlanModelTransition::SwitchToPlanModel { previous_model, .. } = switched.model_transition
     else {
         panic!("expected a switch, got {:?}", switched.model_transition);
     };
-    assert_eq!(previous_model, Some(sonnet.clone()));
-    gate.exit_plan_mode(None, false);
+    assert_eq!(previous_model, Some(gpt5.clone()));
+    assert_eq!(
+        gate.exit_plan_mode(Some(&opus), false).model_transition,
+        PlanModelTransition::RestorePreviousModel {
+            model: gpt5.clone(),
+            deferred: false,
+        }
+    );
+
+    // A stale pending restore is also rejected and consumed by `set_mode_with_transition`.
+    gate.enter_plan_mode(EnterPlanModeRequest {
+        session_id,
+        branch_id,
+        sandbox: sandbox.clone(),
+        entered_at_unix_ms: 1_700_000_001_250,
+        current_model: Some(sonnet.clone()),
+        resolved_plan_model: Some(ResolvedPlanModel::for_plan_role(
+            "anthropic/claude-opus-4-6",
+        )),
+        is_streaming: false,
+    })
+    .unwrap();
+    gate.set_mode(AgentMode::Normal);
+    assert_eq!(
+        gate.set_mode_with_transition(AgentMode::Normal, Some(&gpt5), false),
+        PlanModelTransition::None
+    );
+    assert_eq!(
+        gate.set_mode_with_transition(AgentMode::Normal, Some(&opus), false),
+        PlanModelTransition::None
+    );
 
     // A restore left over from `set_mode` is due even if the mode stays the same, but only once.
     for mode in [AgentMode::Normal, AgentMode::Goal, AgentMode::Prewalk] {
@@ -4730,7 +5078,9 @@ fn set_mode_reentry_preserves_original_pre_plan_model_and_post_approval_exit_doe
             sandbox: sandbox.clone(),
             entered_at_unix_ms: 1_700_000_001_300,
             current_model: Some(sonnet.clone()),
-            resolved_plan_model: None,
+            resolved_plan_model: Some(ResolvedPlanModel::for_plan_role(
+                "anthropic/claude-opus-4-6",
+            )),
             is_streaming: false,
         })
         .unwrap();
