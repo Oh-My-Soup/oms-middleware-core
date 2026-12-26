@@ -48,7 +48,7 @@ impl HandoffMode {
         match mode {
             CompactionMode::Handoff => Some(Self::Handoff),
             CompactionMode::LocalHandoff => Some(Self::LocalHandoff),
-            CompactionMode::Soft | CompactionMode::Shake => None,
+            CompactionMode::Soft | CompactionMode::Shake | CompactionMode::Remote => None,
         }
     }
 }

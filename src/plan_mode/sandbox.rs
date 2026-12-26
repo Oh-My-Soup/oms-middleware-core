@@ -6,9 +6,9 @@
 //! `local://` URIs, absolute paths, sibling files, subdirectories, traversal paths, leaf
 //! symlinks, renames, deletes, multi-target arguments, and workspace paths all fail closed.
 
-mod disk;
-mod hashline;
-mod write_policy;
+pub(crate) mod disk;
+pub(crate) mod hashline;
+pub(crate) mod write_policy;
 
 use std::{
     ffi::OsStr,

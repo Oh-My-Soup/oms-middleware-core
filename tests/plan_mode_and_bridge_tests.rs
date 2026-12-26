@@ -3110,6 +3110,7 @@ fn handoff_bridge_supports_typed_modes_preserves_non_object_artifacts_and_reserv
     ));
     assert!(!HandoffCompaction::supports_mode(CompactionMode::Soft));
     assert!(!HandoffCompaction::supports_mode(CompactionMode::Shake));
+    assert!(!HandoffCompaction::supports_mode(CompactionMode::Remote));
     assert_eq!(
         HandoffMode::from_compaction_mode(CompactionMode::Handoff),
         Some(HandoffMode::Handoff)
@@ -3120,6 +3121,10 @@ fn handoff_bridge_supports_typed_modes_preserves_non_object_artifacts_and_reserv
     );
     assert_eq!(
         HandoffMode::from_compaction_mode(CompactionMode::Shake),
+        None
+    );
+    assert_eq!(
+        HandoffMode::from_compaction_mode(CompactionMode::Remote),
         None
     );
 

@@ -187,7 +187,7 @@ pub(super) fn open_sandbox_dir(
 /// Permits either a missing file (`NotFound`, ready to be created) or an existing regular file.
 /// Rejects live symlinks, dangling symlinks, directories, special files, and ALL non-`NotFound`
 /// errors fail-closed (`CS-33`, `CS-34`).
-pub(super) fn verify_plan_file_not_symlink_under_dir(
+pub(crate) fn verify_plan_file_not_symlink_under_dir(
     confined_dir: &ConfinedRoot,
     relative_name: &str,
     target_display: &str,

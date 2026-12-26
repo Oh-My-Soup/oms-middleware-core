@@ -13,7 +13,7 @@ use crate::error::MiddlewareError;
 /// Parse a Hashline patch script via [`oms_sdk::hashline::parse_patch`], reject destructive
 /// whole-file operations (`REM`, `MV`), and return every referenced section path in authored
 /// order.
-pub(super) fn extract_hashline_patch_targets(
+pub(crate) fn extract_hashline_patch_targets(
     patch_text: &str,
 ) -> Result<Vec<String>, MiddlewareError> {
     if contains_bare_cr(patch_text) {

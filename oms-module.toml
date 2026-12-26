@@ -13,10 +13,17 @@ slot = "middleware"
 version_range = "^0.1.0"
 protocol_range = "^0.1.0"
 negotiated_features = [
-    "shake_compaction",
+    "board_write_guard_hook",
+    "goal_controller",
     "handoff_compaction",
-    "snapcompact_planner",
-    "ttsr_rules",
+    "loop_controller",
+    "lsp_writethrough_hook",
     "mode_gate",
     "plan_mode_lifecycle",
+    "prewalk_controller",
+    "shake_compaction",
+    "shake_modes_and_delta",
+    "snapcompact_planner",
+    "ttsr_rules",
+    "ttsr_stream_interception",
 ]

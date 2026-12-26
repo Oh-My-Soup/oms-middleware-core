@@ -25,7 +25,7 @@ const EDIT_ALLOWED_KEYS: &[&str] = &["root_handle", "patch"];
 ///
 /// Any other write tool name (including `clear_file`, `wipe`, `chmod`, `delete_file`, etc.),
 /// cross-tool argument mismatch, unknown key, or mistyped scalar fails closed.
-pub(super) fn validate_write_tool_and_arguments(
+pub(crate) fn validate_write_tool_and_arguments(
     tool_id: &str,
     args_obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), MiddlewareError> {

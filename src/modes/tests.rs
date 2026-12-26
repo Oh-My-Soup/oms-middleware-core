@@ -1,7 +1,7 @@
 use oms_contracts::{
-    ApprovalSeverity, ArtifactDigest, FsConstraints, LogicalCallId, ModuleId, ModuleTransport,
-    MountMode, PublisherId, ResourceHandleId, SpeculationClass, StoreTrustRootId, TargetTriple,
-    TurnId,
+    ApprovalSeverity, ArtifactDigest, CapabilitySpec, FsConstraints, LogicalCallId, ModuleId,
+    ModuleTransport, MountMode, PublisherId, ResourceHandleId, SpeculationClass, StoreTrustRootId,
+    TargetTriple, TurnId,
 };
 
 use super::*;

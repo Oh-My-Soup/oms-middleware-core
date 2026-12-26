@@ -24,6 +24,9 @@ use oms_contracts::{
 };
 use serde::{Deserialize, Serialize};
 
+pub(crate) use self::sandbox::{
+    disk as plan_sandbox_disk, hashline as plan_sandbox_hashline, write_policy as plan_write_policy,
+};
 pub use self::{
     autosave::{
         DEFAULT_PLAN_AUTOSAVE_DIR, MAX_AUTOSAVE_CANDIDATES, PlanAutosavePayload,
