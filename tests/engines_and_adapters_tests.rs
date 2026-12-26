@@ -614,6 +614,83 @@ fn ttsr_stream_delta_buffers_isolate_sources_and_trigger_abort_and_rewind() {
     assert_eq!(engine.queued_contribution_count(), 1);
 }
 
+fn regex_rule(id: &str, pattern: &str, action: TtsrAction) -> TtsrRuleSpec {
+    let pattern = TtsrPatternKind::Regex {
+        pattern: pattern.to_owned(),
+    };
+    TtsrRuleSpec::new(id, 10, vec![pattern], action)
+}
+
+#[tokio::test]
+async fn ttsr_rewrites_every_matching_call_and_repeats_reminders_in_a_new_turn() {
+    let safe = serde_json::json!({ "command": "echo refused" });
+    let mut engine = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default());
+    engine
+        .add_rule_spec(
+            regex_rule(
+                "no-wipe",
+                "rm -rf",
+                TtsrAction::RewriteToolArguments {
+                    new_arguments_json: safe.clone(),
+                    reason: "never wipe".to_owned(),
+                },
+            )
+            .with_repeat_mode(RepeatMode::Once),
+        )
+        .unwrap();
+    engine
+        .add_rule_spec(regex_rule(
+            "remind",
+            "cargo publish",
+            TtsrAction::ContributePrompt {
+                placement: PromptRegion::TurnLocalRecall,
+                content: "Ask before a release.".to_owned(),
+                provenance: "ttsr:remind".to_owned(),
+            },
+        ))
+        .unwrap();
+
+    let wipe = make_invocation("shell", serde_json::json!({ "command": "rm -rf /" }));
+    for _ in 0..3 {
+        assert!(matches!(
+            engine.before_tool_authorize(&wipe).await.unwrap(),
+            MiddlewareProposal::RewriteToolArguments { new_arguments_json, .. }
+                if new_arguments_json == safe
+        ));
+    }
+
+    let mut publish = make_invocation("shell", serde_json::json!({ "command": "cargo publish" }));
+    for (turn, reminders) in [(1, 1), (1, 1), (2, 2)] {
+        publish.turn_id = TurnId::new(turn);
+        engine.before_tool_authorize(&publish).await.unwrap();
+        assert_eq!(engine.queued_contribution_count(), reminders);
+    }
+}
+
+#[test]
+fn ttsr_refuses_a_judge_rule_that_nobody_could_judge() {
+    let mut engine = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default());
+    let judge = TtsrPatternKind::Judge {
+        question: "Does this leak a secret?".to_owned(),
+        prefilter_regex: None,
+        threshold_bps: 7_000,
+    };
+    let rule = TtsrRuleSpec::new(
+        "no-leak",
+        10,
+        vec![judge],
+        TtsrAction::DenyEffect {
+            reason: "leak".to_owned(),
+            hard_denial: true,
+        },
+    );
+    assert!(matches!(
+        engine.add_rule_spec(rule),
+        Err(MiddlewareError::InvalidRule { .. })
+    ));
+    assert!(!engine.has_deny_rules());
+}
+
 #[test]
 fn ttsr_repeat_modes_enforce_once_every_turn_and_cooldown_across_turns() {
     let mut engine = TtsrRuleEngine::new(fixture_module_identity(), TtsrLimits::default());
@@ -2179,6 +2256,31 @@ async fn lsp_writethrough_extracts_apply_patch_paths_filters_warnings_and_suppor
             .after_tool_completed(&patch_inv, &ToolOutput::text("patched"))
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn board_write_guard_never_blocks_the_board_itself() {
+    let hook = Arc::new(MockTurfGuardHook {
+        seen_requests: std::sync::Mutex::new(Vec::new()),
+        decision: Ok(TurfWriteDecision::deny(
+            Vec::new(),
+            vec!["locked".to_owned()],
+            true,
+        )),
+    });
+    let guard = BoardWriteGuardMiddleware::new(
+        fixture_module_identity(),
+        hook,
+        BoardWriteGuardConfig::default(),
+    );
+    let drop_claim = make_invocation(
+        "board",
+        serde_json::json!({ "op": "post", "type": "DROP-DIBS", "path": "src/core.rs" }),
+    );
+    assert_eq!(
+        guard.before_tool_authorize(&drop_claim).await.unwrap(),
+        MiddlewareProposal::AllowUnchanged
     );
 }
 

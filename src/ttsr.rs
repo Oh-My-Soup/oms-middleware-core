@@ -261,10 +261,11 @@ impl TtsrRuleEngine {
     /// Register and compile a rich [`TtsrRuleSpec`] with explicit [`RepeatMode`], [`InterruptMode`],
     /// stream scoping, path globs, structural/AST patterns, or judge questions.
     ///
-    /// Security invariant: [`TtsrAction::DenyEffect`] rules are NEVER suppressed by [`RepeatMode`].
+    /// [`RepeatMode`] limits only prompt reminders. A rule that denies or rewrites a call applies to
+    /// every matching call, because the second dangerous call is as dangerous as the first.
     pub fn add_rule_spec(&mut self, spec: TtsrRuleSpec) -> Result<(), MiddlewareError> {
         let repeat_gate =
-            (!matches!(spec.action, TtsrAction::DenyEffect { .. })).then_some(spec.repeat_mode);
+            matches!(spec.action, TtsrAction::ContributePrompt { .. }).then_some(spec.repeat_mode);
         self.add_rule_internal(spec, repeat_gate)
     }
 
@@ -318,6 +319,18 @@ impl TtsrRuleEngine {
             return Err(MiddlewareError::InvalidRule {
                 rule_id: spec.rule_id,
                 reason: "rule must declare at least one pattern".to_owned(),
+            });
+        }
+
+        let asks_judge = spec
+            .patterns
+            .iter()
+            .any(|pattern| matches!(pattern, TtsrPatternKind::Judge { .. }));
+        if asks_judge && self.judge.is_none() {
+            return Err(MiddlewareError::InvalidRule {
+                rule_id: spec.rule_id,
+                reason: "`judge` patterns are not available, so the rule would never apply"
+                    .to_owned(),
             });
         }
 
@@ -749,6 +762,14 @@ impl Middleware for TtsrRuleEngine {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<MiddlewareProposal, SdkError> {
+        if let Ok(mut state) = self.runtime_state.write() {
+            state.observe_turn((
+                invocation.session_id,
+                invocation.branch_id,
+                invocation.turn_id,
+            ));
+        }
+
         let scope = ExecutionContextScope::Session {
             session_id: invocation.session_id,
             branch_id: invocation.branch_id,

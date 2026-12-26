@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use oms_contracts::{
-    BlobRef, ContentDigest, ExecutionContextScope, ModuleIdentity, PromptContribution,
-    PromptRegion, TrustClass,
+    BlobRef, BranchId, ContentDigest, ExecutionContextScope, ModuleIdentity, PromptContribution,
+    PromptRegion, SessionId, TrustClass, TurnId,
 };
 
 use crate::{
@@ -25,8 +25,8 @@ pub(super) struct CompiledTtsrRule {
     pub(super) spec: TtsrRuleSpec,
     pub(super) patterns: Vec<CompiledPattern>,
     pub(super) globs: Vec<TtsrGlobMatcher>,
-    /// `None` preserves legacy repeatable `add_rule` semantics; `Some(mode)` enforces
-    /// exact [`RepeatMode`] gating for rules registered via [`crate::TtsrRuleEngine::add_rule_spec`].
+    /// `None` applies the rule to every match; `Some(mode)` limits how often a prompt reminder of
+    /// [`crate::TtsrRuleEngine::add_rule_spec`] repeats.
     pub(super) repeat_gate: Option<RepeatMode>,
 }
 
@@ -104,6 +104,8 @@ pub(super) struct StreamBufferEntry {
 #[derive(Debug, Default)]
 pub(super) struct TtsrRuntimeState {
     pub(super) current_turn: u64,
+    /// The turn of the last tool call.
+    pub(super) observed_turn: Option<(SessionId, BranchId, TurnId)>,
     pub(super) trigger_records: BTreeMap<String, RuleTriggerRecord>,
     pub(super) stream_buffers: BTreeMap<String, StreamBufferEntry>,
     pub(super) stream_buffer_order: VecDeque<String>,
@@ -111,6 +113,15 @@ pub(super) struct TtsrRuntimeState {
 }
 
 impl TtsrRuntimeState {
+    /// Count a new turn when a tool call comes from another turn than the one before, so that
+    /// repeat limits end without a host that calls `advance_turn`.
+    pub(super) fn observe_turn(&mut self, turn: (SessionId, BranchId, TurnId)) {
+        let previous = self.observed_turn.replace(turn);
+        if previous.is_some_and(|previous| previous != turn) {
+            self.current_turn = self.current_turn.saturating_add(1);
+        }
+    }
+
     pub(super) fn can_trigger(&self, rule_id: &str, gate: Option<RepeatMode>) -> bool {
         let Some(mode) = gate else {
             return true;

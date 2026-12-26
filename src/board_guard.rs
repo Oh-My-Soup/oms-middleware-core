@@ -26,8 +26,12 @@ use crate::{
 /// Default scope prefix prepended to extracted file paths (matches `oms-tool-board`).
 pub const DEFAULT_BOARD_SCOPE_PREFIX: &str = "file:";
 
-/// Default fallback scope checked when a mutating tool does not specify explicit file paths.
+/// Scope checked when a tool does not say which files it changes. It stands for "some unknown file",
+/// so only whole-board stops and bans apply to it, never a claim on one file.
 pub const DEFAULT_BOARD_FALLBACK_SCOPE: &str = "board:*";
+
+/// The board itself. Its own rules cover every call, and only it can drop a claim or lift a stop.
+const BOARD_TOOL_ID: &str = "board";
 
 /// Maximum queued board-guard guidance contributions per scope (`CS-37`).
 const MAX_GUARD_QUEUED_PER_SCOPE: usize = 16;
@@ -328,6 +332,10 @@ impl Middleware for BoardWriteGuardMiddleware {
         &self,
         invocation: &ToolInvocation,
     ) -> Result<MiddlewareProposal, SdkError> {
+        if invocation.tool_id == BOARD_TOOL_ID {
+            return Ok(MiddlewareProposal::AllowUnchanged);
+        }
+
         let class = {
             let guard = self
                 .state
