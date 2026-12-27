@@ -9,11 +9,13 @@ use crate::{
 
 /// State carried across non-active-planning modes so an approved plan and any unrestored
 /// `pre_plan_model` (if the caller left Plan Mode via [`super::ModeGateMiddleware::set_mode`])
-/// are never silently dropped.
+/// are never silently dropped. `active_plan_model` identifies the model on which that pending
+/// restore remains valid.
 #[derive(Debug, Default)]
 pub(super) struct InactivePlanCarry {
     pub(super) plan: PlanModeState,
     pub(super) pending_pre_plan_model: Option<ModelSelectionSnapshot>,
+    pub(super) active_plan_model: Option<String>,
 }
 
 /// Unified execution mode and Plan Mode lifecycle state (`CS-83`).
@@ -32,6 +34,7 @@ pub(super) enum GateExecutionState {
         plan: PlanModeState,
         prewalk_checklist_items: usize,
         pending_pre_plan_model: Option<ModelSelectionSnapshot>,
+        active_plan_model: Option<String>,
     },
 }
 
@@ -52,6 +55,7 @@ impl GateExecutionState {
                 plan: carry.plan,
                 prewalk_checklist_items,
                 pending_pre_plan_model: carry.pending_pre_plan_model,
+                active_plan_model: carry.active_plan_model,
             },
         }
     }
@@ -115,6 +119,28 @@ impl GateExecutionState {
         }
     }
 
+    pub(super) fn active_plan_model(&self) -> Option<&str> {
+        match self {
+            Self::Normal(carry) | Self::Goal(carry) | Self::Prewalk { carry, .. } => {
+                carry.active_plan_model.as_deref()
+            }
+            Self::Plan {
+                active_plan_model, ..
+            } => active_plan_model.as_deref(),
+        }
+    }
+
+    pub(super) fn set_active_plan_model(&mut self, model: Option<String>) {
+        match self {
+            Self::Normal(carry) | Self::Goal(carry) | Self::Prewalk { carry, .. } => {
+                carry.active_plan_model = model;
+            }
+            Self::Plan {
+                active_plan_model, ..
+            } => *active_plan_model = model,
+        }
+    }
+
     pub(super) fn take_pending_pre_plan_model(&mut self) -> Option<ModelSelectionSnapshot> {
         match self {
             Self::Normal(carry) | Self::Goal(carry) | Self::Prewalk { carry, .. } => {
@@ -134,11 +160,13 @@ impl GateExecutionState {
             Self::Plan {
                 plan,
                 pending_pre_plan_model,
+                active_plan_model,
                 ..
             } => match plan {
                 PlanModeState::Planning(active) => InactivePlanCarry {
                     plan: PlanModeState::Inactive,
                     pending_pre_plan_model: active.pre_plan_model.or(pending_pre_plan_model),
+                    active_plan_model,
                 },
                 PlanModeState::AwaitingReview(proposal) => InactivePlanCarry {
                     plan: PlanModeState::Inactive,
@@ -146,10 +174,12 @@ impl GateExecutionState {
                         .session
                         .pre_plan_model
                         .or(pending_pre_plan_model),
+                    active_plan_model,
                 },
                 PlanModeState::Inactive | PlanModeState::Approved(_) => InactivePlanCarry {
                     plan,
                     pending_pre_plan_model,
+                    active_plan_model,
                 },
             },
         }
